@@ -1,12 +1,15 @@
-"""Offline regression tests for language-dependent Git update sources."""
+"""Offline regression tests for time zone based Git update sources."""
+import os
 import pathlib
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 from moonraker.components.update_manager.git_deploy import (
-    GitDeploy, GitRepo, read_screen_language,
+    GitDeploy, GitRepo, is_china_timezone,
 )
 from moonraker.utils import ServerError
 
@@ -28,9 +31,6 @@ def git(path, *args):
 class LocalHelper:
     scmd_error = GitError
 
-    def __init__(self, data_path):
-        self.data_path = data_path
-
     def check_update_allowed(self):
         pass
 
@@ -47,9 +47,6 @@ class LocalHelper:
 
     def get_server(self):
         return self
-
-    def get_app_args(self):
-        return {"data_path": str(self.data_path)}
 
     def is_debug_enabled(self):
         return False
@@ -98,6 +95,33 @@ class LocalGitRepo(GitRepo):
             git(self.git_path, "update-ref", prefix + branch, head)
 
 
+class TestHostTimezone(unittest.TestCase):
+    def test_named_zones(self):
+        for zone in ("Asia/Shanghai", "PRC", "Asia/Urumqi", "Asia/Chongqing",
+                     "Asia/Harbin", ":/usr/share/zoneinfo/Asia/Shanghai"):
+            with self.subTest(zone=zone), patch.dict(os.environ, TZ=zone):
+                self.assertTrue(is_china_timezone())
+        for zone in ("UTC", "Asia/Singapore", "CST", "America/Chicago",
+                     "Australia/Perth", "Unknown"):
+            with self.subTest(zone=zone), patch.dict(os.environ, TZ=zone):
+                self.assertFalse(is_china_timezone())
+
+    @patch.dict(os.environ, TZ="")
+    def test_localtime_precedes_stale_timezone_file(self):
+        with patch("os.readlink", return_value="../usr/share/zoneinfo/Etc/UTC"), \
+                patch.object(pathlib.Path, "read_text", return_value="PRC"):
+            self.assertFalse(is_china_timezone())
+        with patch("os.readlink", return_value="/usr/share/zoneinfo/Asia/Shanghai"):
+            self.assertTrue(is_china_timezone())
+
+    @patch.dict(os.environ, TZ="")
+    @patch("os.readlink", side_effect=OSError)
+    def test_timezone_file_and_unknown_host(self, readlink):
+        with patch.object(pathlib.Path, "read_text", return_value="Asia/Shanghai\n"):
+            self.assertTrue(is_china_timezone())
+        with patch.object(pathlib.Path, "read_text", side_effect=OSError):
+            self.assertFalse(is_china_timezone())
+
 
 class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -120,9 +144,10 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         git(self.client, "remote", "add", "origin", str(self.origin))
         git(self.client, "config", "branch.main.remote", "origin")
         git(self.client, "config", "branch.main.merge", "refs/heads/main")
-        self.config = root / "config" / "KlipperScreen.conf"
-        self.config.parent.mkdir()
-        self.repo = LocalGitRepo(LocalHelper(root), self.client, "test-client",
+        environment = patch.dict(os.environ, TZ="UTC")
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.repo = LocalGitRepo(LocalHelper(), self.client, "test-client",
                                  str(self.origin), None, "main", "dev")
         self.repo.restore_state({})
         self.repo.remote_heads["origin"] = {"main": self.origin_head}
@@ -135,8 +160,9 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
             "commit", "-m", message)
         return git(path, "rev-parse", "HEAD")
 
-    def language(self, lang):
-        self.config.write_text(f"[main]\nlanguage = {lang}\n", encoding="utf-8")
+    @staticmethod
+    def timezone(zone):
+        os.environ["TZ"] = zone
 
     def add_mirror(self):
         git(self.client, "remote", "add", "gitee", str(self.mirror))
@@ -146,22 +172,39 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.repo.alias = "klipperscreen"
         self.add_mirror()
         self.commit_marker()
-        for lang, first, last in (("zh_CN", "gitee", "origin"),
-                                  ("en", "origin", "gitee")):
-            self.language(lang)
-            self.repo.transport_commands.clear()
-            self.repo.failed_remotes = {first, first + "_backup", last}
-            backup = last + "_backup"
+        urls = self.repo._backup_sources()
+        for backup in urls:
             self.repo.remote_heads[backup] = {"main": self.marker_head}
-            await self.repo.initialize()
-            urls = self.repo._backup_sources()
-            self.assertEqual([shlex.split(c)[1] for c in self.repo.transport_commands],
-                             [first, urls[first + "_backup"], last, urls[backup]])
-            await self.repo.initialize(need_fetch=False)
-            self.assertEqual(self.repo.git_remote, backup)
-            self.assertTrue(self.repo.check_is_valid())
-            self.assertEqual(len(self.repo.transport_commands), 4)
-            self.assertEqual(git(self.client, "remote"), "gitee\norigin")
+        for zone, order in (
+            ("Asia/Shanghai", ["gitee_backup", "gitee", "origin_backup", "origin"]),
+            ("America/New_York", ["origin_backup", "origin", "gitee_backup", "gitee"]),
+        ):
+            self.timezone(zone)
+            for index, selected in enumerate(order):
+                with self.subTest(zone=zone, selected=selected):
+                    self.repo.transport_commands.clear()
+                    self.repo.failed_remotes = set(order[:index])
+                    await self.repo.initialize()
+                    self.assertEqual(self.repo.git_remote, selected)
+                    self.assertTrue(self.repo.check_is_valid())
+                    await self.repo.initialize(need_fetch=False)
+                    self.assertEqual(self.repo.git_remote, selected)
+                    self.assertEqual(
+                        [shlex.split(c)[1] for c in self.repo.transport_commands],
+                        [urls.get(r, r) for r in order[:index + 1]])
+        self.assertEqual(git(self.client, "remote"), "gitee\norigin")
+
+    async def test_mks_backups_without_primary_remotes(self):
+        self.repo.alias = "KlipperScreen"
+        self.timezone("Asia/Shanghai")
+        self.commit_marker()
+        git(self.client, "remote", "remove", "origin")
+        self.repo.failed_remotes = {"gitee_backup"}
+        self.repo.remote_heads["origin_backup"] = {"main": self.marker_head}
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_remote, "origin_backup")
+        self.assertTrue(self.repo.check_is_valid())
+        self.assertEqual(git(self.client, "remote"), "")
 
     def commit_marker(self):
         (self.client / "screen.py").write_text("# screen")
@@ -172,7 +215,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_backup_fetch_and_fast_forward(self):
         self.repo.alias = "KlipperScreen"
-        self.language("en")
         self.commit_marker()
         git(self.client, "config", "--unset", "branch.main.remote")
         config = self.client / ".git" / "config"
@@ -180,8 +222,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
         async def local_fetch(cmd, **kwargs):
             args = shlex.split(cmd)
-            if args[1] == "origin":
-                raise ServerError("offline")
             self.assertEqual(args[1], "https://github.com/mks-motherboard/KlipperScreen")
             args[1] = str(self.mirror)
             git(self.client, *args)
@@ -198,16 +238,17 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_primary_and_wrong_project(self):
         self.repo.alias = "KlipperScreen"
-        self.language("zh")
+        self.timezone("Asia/Shanghai")
         self.repo.remote_heads["gitee_backup"] = {"main": self.mirror_head}
+        self.repo.failed_remotes = {"origin_backup"}
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "origin")
         self.assertTrue(self.repo.check_is_valid())
         self.assertIn("https://gitee.com/mks-motherboard/KlipperScreen",
                       self.repo.transport_commands[0])
 
-    async def test_chinese_origin_only(self):
-        self.language("zh_CN")
+    async def test_china_zone_origin_only(self):
+        self.timezone("Asia/Shanghai")
         await self.repo.initialize()
         self.assertTrue(self.repo.check_is_valid())
         self.assertEqual(self.repo.git_remote, "origin")
@@ -216,9 +257,9 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.origin_head)
         self.assertEqual(len(self.repo.transport_commands), 1)
 
-    async def test_chinese_mirror_uses_same_branch_and_hash(self):
+    async def test_china_zone_mirror_uses_same_branch_and_hash(self):
         self.add_mirror()
-        self.language("zh_TW")
+        self.timezone("Asia/Urumqi")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "gitee")
         self.assertEqual(self.repo.git_branch, "main")
@@ -230,15 +271,37 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.repo.transport_commands), 1)
         self.assertEqual(git(self.client, "config", "branch.main.remote"), "origin")
 
-    async def test_language_switch_without_restart(self):
+    async def test_timezone_switch_without_restart(self):
         self.add_mirror()
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "gitee")
-        self.language("en")
+        self.timezone("UTC")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "origin")
         self.assertEqual(self.repo.upstream_commit, self.origin_head)
+
+    async def test_cached_order_invalidates_on_migration_or_zone_change(self):
+        deploy = GitDeploy.__new__(GitDeploy)
+        deploy.repo = self.repo
+        deploy.name = "test-client"
+        deploy.refresh_interval = 3600
+        deploy.cfg_hash = "unchanged"
+        deploy.cmd_helper = Mock()
+        deploy.cmd_helper.get_umdb.return_value = AsyncMock()
+        self.timezone("Asia/Shanghai")
+        await self.repo.initialize()
+        storage = dict(self.repo.get_persistent_data(), is_valid=True,
+                       last_refresh_time=time.time(), last_config_hash="unchanged")
+        deploy.cmd_helper.get_umdb.return_value.get.return_value = storage
+        await deploy.initialize()
+        self.assertFalse(deploy.needs_refresh())
+        self.timezone("UTC")
+        await deploy.initialize()
+        self.assertTrue(deploy.needs_refresh())
+        del storage["prefer_gitee"]
+        await deploy.initialize()
+        self.assertTrue(deploy.needs_refresh())
 
     async def test_only_gitee_with_stale_origin_tracking(self):
         self.add_mirror()
@@ -247,9 +310,9 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         # Existing machines may have this historical mapping.
         git(self.client, "config", "remote.gitee.fetch",
             "+refs/heads/*:refs/remotes/origin/*")
-        for language in ("zh_CN", "en"):
-            with self.subTest(language=language):
-                self.language(language)
+        for zone in ("Asia/Shanghai", "UTC"):
+            with self.subTest(zone=zone):
+                self.timezone(zone)
                 await self.repo.initialize()
                 self.assertTrue(self.repo.check_is_valid())
                 self.assertEqual(self.repo.git_remote, "gitee")
@@ -265,13 +328,11 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
     async def test_only_gitee_without_tracking_configuration(self):
         self.add_mirror()
         git(self.client, "remote", "remove", "origin")
-        self.language("en")
         await self.repo.initialize()
         self.assertTrue(self.repo.check_is_valid())
         self.assertEqual(self.repo.git_remote, "gitee")
 
-    async def test_english_origin_only(self):
-        self.language("en")
+    async def test_utc_origin_only(self):
         await self.repo.initialize()
         self.assertTrue(self.repo.check_is_valid())
         self.assertEqual(self.repo.git_remote, "origin")
@@ -281,10 +342,9 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         git(self.client, "config", "remote.gitee.fetch",
             "+refs/heads/*:refs/remotes/origin/*")
         git(self.client, "config", "branch.main.remote", "gitee")
-        self.language("en")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "origin")
-        self.language("zh-HK")
+        self.timezone("PRC")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "gitee")
         self.assertEqual(git(self.client, "rev-parse", "origin/main"),
@@ -294,7 +354,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(git(self.client, "config", "remote.gitee.fetch"),
                          "+refs/heads/*:refs/remotes/origin/*")
         # The refresh after merge must keep using the chosen source.
-        self.language("en")
+        self.timezone("UTC")
         await self.repo.pull()
         await self.repo.initialize(need_fetch=False)
         self.assertEqual(self.repo.git_remote, "gitee")
@@ -302,7 +362,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_remote_is_invalid(self):
         git(self.client, "remote", "remove", "origin")
-        self.language("en")
         with self.assertRaises(ServerError):
             await self.repo.initialize()
         self.assertFalse(self.repo.check_is_valid())
@@ -311,10 +370,10 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
     async def test_preferred_fetch_failure_falls_back(self):
         self.add_mirror()
-        for lang, failed, expected in (("zh_CN", "gitee", "origin"),
-                                       ("en", "origin", "gitee")):
-            with self.subTest(lang=lang):
-                self.language(lang)
+        for zone, failed, expected in (("PRC", "gitee", "origin"),
+                                       ("UTC", "origin", "gitee")):
+            with self.subTest(zone=zone):
+                self.timezone(zone)
                 self.repo.failed_remotes = {failed}
                 await self.repo.initialize()
                 self.assertEqual(self.repo.git_remote, expected)
@@ -322,7 +381,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
     async def test_corruption_does_not_trigger_source_fallback(self):
         self.add_mirror()
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         self.repo.corrupt_remotes = {"gitee"}
         with self.assertRaises(ServerError):
             await self.repo.initialize()
@@ -344,7 +403,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
     async def test_mirror_missing_branch(self):
         self.add_mirror()
         self.repo.remote_heads["gitee"] = {"other": self.mirror_head}
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "origin")
         self.assertTrue(self.repo.check_is_valid())
@@ -352,13 +411,13 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
     async def test_incompatible_mirror_uses_origin(self):
         git(self.client, "merge", "--ff-only", "origin-source")
         self.add_mirror()
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "origin")
         self.assertTrue(self.repo.check_is_valid())
 
     async def test_origin_without_tracking_configuration(self):
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         git(self.client, "config", "--unset", "branch.main.remote")
         git(self.client, "config", "--unset", "branch.main.merge")
         await self.repo.initialize()
@@ -367,7 +426,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
 
     async def test_beta_tag_must_belong_to_selected_remote(self):
         self.add_mirror()
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         self.repo.is_beta = True
         git(self.client, "tag", "v1.2.0", self.origin_head)
         git(self.client, "tag", "v1.1.0", self.mirror_head)
@@ -378,14 +437,13 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.mirror_head)
 
     async def test_local_commit_keeps_invalid(self):
-        self.language("zh_CN")
+        self.timezone("Asia/Shanghai")
         local_head = self.commit(self.client, "local change")
         await self.repo.initialize()
         self.assertFalse(self.repo.check_is_valid())
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), local_head)
 
     async def test_dirty_and_detached_are_not_hidden(self):
-        self.language("en")
         (self.client / "file.txt").write_text("dirty", encoding="utf-8")
         await self.repo.initialize()
         self.assertTrue(self.repo.is_dirty())
@@ -397,7 +455,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.repo.git_status, "detached")
 
     async def test_git_status_distinguishes_ahead_and_divergence(self):
-        self.language("en")
         await self.repo.initialize()
         self.assertEqual(self.repo.get_repo_status()["git_status"], "update_available")
         await self.repo.pull()
@@ -417,7 +474,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
 
     async def test_failure_clears_stale_results(self):
-        self.language("en")
         await self.repo.initialize()
         self.repo.failed_remotes.add("origin")
         with self.assertRaises(ServerError):
@@ -429,7 +485,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.repo.check_is_valid())
 
     async def test_beta_missing_tags_and_first_release(self):
-        self.language("en")
         self.repo.is_beta = True
         git(self.client, "tag", "-d", "v1.0.0")
         await self.repo.initialize()
@@ -446,8 +501,6 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
             "v1.10.0-beta.2\nv1.10.0-beta.10"), "v1.10.0-beta.10")
 
     async def test_already_current_reports_completion(self):
-        from unittest.mock import Mock
-        self.language("en")
         git(self.client, "merge", "--ff-only", "origin-source")
         deploy = GitDeploy.__new__(GitDeploy)
         deploy.repo = self.repo
@@ -459,8 +512,8 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         deploy.notify_status.assert_called_once_with(
             "Already up to date", is_complete=True)
 
-    def setup_hard_recovery(self, lang):
-        self.language(lang)
+    def setup_hard_recovery(self, zone, success_on=4):
+        self.timezone(zone)
         self.repo.alias = "KlipperScreen"
         self.add_mirror()
         self.commit_marker()
@@ -471,7 +524,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parts[0], "clone")
             url = parts[-2]
             self.clones.append(url)
-            if len(self.clones) < 4:
+            if len(self.clones) < success_on:
                 raise ServerError("network down")
             parts[-2] = str(self.mirror)
             git(self.client, *parts)
@@ -480,34 +533,50 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.repo._run_git_cmd_async = local_clone
 
     async def test_hard_recovery_validates_before_replacement(self):
-        self.setup_hard_recovery("zh_CN")
+        self.setup_hard_recovery("Asia/Shanghai")
         async with self.repo.clone():
             await self.repo.initialize(need_fetch=False)
             self.assertEqual(self.repo.git_status, "current")
         backups = self.repo._backup_sources()
         self.assertEqual(self.clones, [
-            str(self.mirror), backups["gitee_backup"],
-            str(self.origin), backups["origin_backup"]])
+            backups["gitee_backup"], str(self.mirror),
+            backups["origin_backup"], str(self.origin)])
         self.assertEqual(git(self.client, "remote", "get-url", "origin"),
                          str(self.origin))
         self.assertEqual(git(self.client, "remote", "get-url", "gitee"),
                          str(self.mirror))
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.marker_head)
 
+    async def test_backup_recovery_preserves_single_primary(self):
+        self.setup_hard_recovery("Asia/Shanghai", success_on=1)
+        git(self.client, "remote", "remove", "gitee")
+        async with self.repo.clone():
+            await self.repo.initialize(need_fetch=False)
+            self.assertEqual(self.repo.git_remote, "gitee_backup")
+            self.assertEqual(self.repo.git_status, "current")
+        self.assertEqual(self.clones, [self.repo._backup_sources()["gitee_backup"]])
+        self.assertEqual(git(self.client, "remote"), "origin")
+        self.assertEqual(git(self.client, "remote", "get-url", "origin"),
+                         str(self.origin))
+        self.assertEqual(git(self.client, "config", "branch.main.remote"), "origin")
+
     async def test_hard_recovery_restores_original_after_failure(self):
-        self.setup_hard_recovery("en")
+        self.setup_hard_recovery("UTC")
         head = git(self.client, "rev-parse", "HEAD")
         (self.client / "local.txt").write_text("preserve me")
         with self.assertRaisesRegex(ServerError, "dependency failure"):
             async with self.repo.clone():
                 await self.repo.initialize(need_fetch=False)
                 raise ServerError("dependency failure")
-        self.assertEqual(self.clones[0], str(self.origin))
+        backups = self.repo._backup_sources()
+        self.assertEqual(self.clones, [
+            backups["origin_backup"], str(self.origin),
+            backups["gitee_backup"], str(self.mirror)])
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
         self.assertEqual((self.client / "local.txt").read_text(), "preserve me")
 
     async def test_hard_recovery_aborts_when_print_starts(self):
-        self.setup_hard_recovery("zh_CN")
+        self.setup_hard_recovery("Asia/Shanghai")
         def refuse_after_download():
             if len(self.clones) == 4:
                 raise ServerError("print started")
@@ -520,20 +589,13 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.client / "screen.py").exists())
 
     async def test_hard_recovery_rejects_wrong_project(self):
-        self.setup_hard_recovery("en")
+        self.setup_hard_recovery("UTC")
         git(self.client, "bundle", "create", str(self.mirror), "main")
         head = git(self.client, "rev-parse", "HEAD")
         with self.assertRaisesRegex(ServerError, "No usable recovery source"):
             async with self.repo.clone():
                 self.fail("A checkout without screen.py must not be installed")
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
-
-    def test_saved_language_overrides_user_setting(self):
-        self.config.write_text(
-            "[main]\nlanguage = en\n"
-            "#~# --- Do not edit below this line. This section is auto generated --- #~#\n"
-            "#~# [main]\n#~# language = zh_CN\n", encoding="utf-8")
-        self.assertEqual(read_screen_language(self.config), "zh_CN")
 
 
 if __name__ == "__main__":

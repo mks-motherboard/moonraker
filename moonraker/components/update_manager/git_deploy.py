@@ -5,14 +5,12 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 from __future__ import annotations
-import configparser
 import asyncio
 import os
 import pathlib
 import shutil
 import re
 import logging
-import locale
 import shlex
 import tempfile
 from contextlib import asynccontextmanager
@@ -52,9 +50,10 @@ class GitDeploy(AppDeploy):
     async def initialize(self) -> Dict[str, Any]:
         storage = await super().initialize()
         self.repo.restore_state(storage)
-        if not self._is_valid or self.repo.git_status not in (
-                "current", "update_available"):
-            # Recheck old schemas and cached failures on startup.
+        if (not self._is_valid or self.repo.git_status not in
+                ("current", "update_available") or
+                self.repo.prefer_gitee != is_china_timezone()):
+            # Recheck failures and cached results from a different source order.
             self.last_refresh_time = 0.
         if not self.needs_refresh():
             self.repo.log_repo_info()
@@ -82,7 +81,7 @@ class GitDeploy(AppDeploy):
 
     async def update(self) -> bool:
         await self.repo.wait_for_init()
-        # Refresh before changing files: language, remotes and local changes
+        # Refresh before changing files: time zone, remotes and local changes
         # may have changed since the last status request.
         await self._update_repo_state()
         if not self._is_valid:
@@ -252,6 +251,11 @@ MKS_PROJECTS = {
     "moonraker-obico": "moonraker_obico/app.py",
 }
 MKS_HOSTS = {"origin": "github.com", "gitee": "gitee.com"}
+CHINA_TIMEZONES = {
+    "Asia/Shanghai", "Asia/Urumqi", "PRC", "Asia/Chongqing",
+    "Asia/Chungking", "Asia/Harbin", "Asia/Kashgar", "Asia/Beijing",
+    "China Standard Time",
+}
 GIT_MAX_LOG_CNT = 100
 GIT_LOG_FMT = (
     "\"sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E\""
@@ -262,26 +266,25 @@ GIT_REF_FMT = (
 )
 
 
-def read_screen_language(config_path: pathlib.Path) -> str:
-    """Read the user configuration and the newer saved UI overrides."""
-    marker = "#~# --- Do not edit below this line. This section is auto generated --- #~#"
-    user_lines: List[str] = []
-    saved_lines: List[str] = []
-    saved = False
-    try:
-        for line in config_path.read_text(encoding="utf-8-sig").splitlines():
-            if line == marker:
-                saved = True
-            elif not saved:
-                user_lines.append(line)
-            elif line.startswith("#~# "):
-                saved_lines.append(line[4:])
-        config = configparser.ConfigParser(interpolation=None, strict=False)
-        config.read_string("\n".join(user_lines))
-        config.read_string("\n".join(saved_lines))
-        return config.get("main", "language", fallback="").strip()
-    except (OSError, UnicodeError, configparser.Error):
-        return ""
+def is_china_timezone() -> bool:
+    """Use the host's named zone. Neither CST nor UTC+8 identifies China."""
+    zone = os.environ.get("TZ", "").strip().lstrip(":")
+    if not zone or zone == "/etc/localtime":
+        # timedatectl updates this link even when /etc/timezone is stale.
+        try:
+            zone = os.readlink("/etc/localtime").rpartition("/zoneinfo/")[2]
+        except OSError:
+            zone = ""
+        if not zone:
+            try:
+                zone = pathlib.Path("/etc/timezone").read_text(
+                    encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                return False
+    zone = zone.rsplit("/zoneinfo/", 1)[-1]
+    if zone.startswith(("posix/", "right/")):
+        zone = zone.split("/", 1)[1]
+    return zone in CHINA_TIMEZONES
 
 
 class GitRepo:
@@ -323,8 +326,6 @@ class GitRepo:
         self.fetch_timeout_handle: Optional[asyncio.Handle] = None
         self.fetch_input_recd: bool = False
         self.is_beta = channel == "beta"
-        data_path = pathlib.Path(self.server.get_app_args()["data_path"])
-        self.screen_config_path = data_path.joinpath("config", "KlipperScreen.conf")
 
     def _mks_project(self) -> Optional[str]:
         names = (self.alias.lower(), self.git_path.name.lower())
@@ -339,21 +340,15 @@ class GitRepo:
                 for name, host in MKS_HOSTS.items()}
 
     def _source_order(self, remotes: List[str]) -> List[str]:
-        config_path = self.screen_config_path
-        if not config_path.is_file():
-            config_path = config_path.with_name("klipperscreen.conf")
-        language = read_screen_language(config_path)
-        if language in ("", "system_lang"):
-            language = locale.getlocale()[0] or ""
-        chinese = language.lower().replace("-", "_").split("_")[0] == "zh"
-        preferred = ("gitee", "origin") if chinese else ("origin", "gitee")
+        self.prefer_gitee = is_china_timezone()
+        preferred = ("gitee", "origin") if self.prefer_gitee else ("origin", "gitee")
         candidates = []
         backups = self._backup_sources()
         for name in preferred:
-            if name in remotes:
-                candidates.append(name)
             if backups:
                 candidates.append(f"{name}_backup")
+            if name in remotes:
+                candidates.append(name)
         return candidates
 
     async def _select_remote(self, need_fetch: bool) -> None:
@@ -458,6 +453,7 @@ class GitRepo:
 
     def restore_state(self, storage: Dict[str, Any]) -> None:
         self.git_status: str = storage.get("git_status", "invalid")
+        self.prefer_gitee: Optional[bool] = storage.get("prefer_gitee")
         self._sources_unavailable = False
         self.valid_git_repo: bool = storage.get('repo_valid', False)
         self.git_owner: str = storage.get('git_owner', "?")
@@ -487,6 +483,7 @@ class GitRepo:
     def get_persistent_data(self) -> Dict[str, Any]:
         return {
             'git_status': self.git_status,
+            'prefer_gitee': self.prefer_gitee,
             'repo_valid': self.valid_git_repo,
             'git_owner': self.git_owner,
             'git_repo_name': self.git_repo_name,
