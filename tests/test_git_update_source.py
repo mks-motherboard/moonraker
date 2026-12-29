@@ -5,7 +5,9 @@ import subprocess
 import tempfile
 import unittest
 
-from moonraker.components.update_manager.git_deploy import GitRepo, read_screen_language
+from moonraker.components.update_manager.git_deploy import (
+    GitDeploy, GitRepo, read_screen_language,
+)
 from moonraker.utils import ServerError
 
 
@@ -28,6 +30,20 @@ class LocalHelper:
 
     def __init__(self, data_path):
         self.data_path = data_path
+
+    def check_update_allowed(self):
+        pass
+
+    def get_event_loop(self):
+        return self
+
+    async def run_in_thread(self, func, *args):
+        return func(*args)
+
+    async def run_cmd_with_response(self, cmd, **kwargs):
+        git_cmd, option, path, *args = shlex.split(cmd)
+        assert (git_cmd, option) == ("git", "-C")
+        return git(path, *args)
 
     def get_server(self):
         return self
@@ -291,6 +307,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
             await self.repo.initialize()
         self.assertFalse(self.repo.check_is_valid())
         self.assertEqual(self.repo.git_remote, "?")
+        self.assertEqual(self.repo.git_status, "invalid")
 
     async def test_preferred_fetch_failure_falls_back(self):
         self.add_mirror()
@@ -312,6 +329,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.repo.check_is_valid())
         self.assertEqual(len(self.repo.transport_commands), 1)
         self.assertTrue(self.repo.repo_corrupt)
+        self.assertEqual(self.repo.git_status, "corrupt")
 
     def test_network_error_is_not_object_corruption(self):
         self.assertFalse(self.repo._is_object_corruption(
@@ -371,10 +389,144 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         (self.client / "file.txt").write_text("dirty", encoding="utf-8")
         await self.repo.initialize()
         self.assertTrue(self.repo.is_dirty())
+        self.assertEqual(self.repo.git_status, "dirty")
         git(self.client, "restore", "file.txt")
         git(self.client, "checkout", "--detach", "HEAD")
         await self.repo.initialize()
         self.assertFalse(self.repo.check_is_valid())
+        self.assertEqual(self.repo.git_status, "detached")
+
+    async def test_git_status_distinguishes_ahead_and_divergence(self):
+        self.language("en")
+        await self.repo.initialize()
+        self.assertEqual(self.repo.get_repo_status()["git_status"], "update_available")
+        await self.repo.pull()
+        await self.repo.initialize(need_fetch=False)
+        self.assertEqual(self.repo.git_status, "current")
+        head = self.commit(self.client, "locally ahead")
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_status, "ahead")
+        self.assertFalse(self.repo.check_is_valid())
+        with self.assertRaises(ServerError):
+            await self.repo.reset()
+        with self.assertRaises(ServerError):
+            await self.repo.pull()
+        self.repo.remote_heads["origin"]["main"] = self.mirror_head
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_status, "diverged")
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
+
+    async def test_failure_clears_stale_results(self):
+        self.language("en")
+        await self.repo.initialize()
+        self.repo.failed_remotes.add("origin")
+        with self.assertRaises(ServerError):
+            await self.repo.initialize()
+        status = self.repo.get_repo_status()
+        self.assertEqual(status["git_status"], "unavailable")
+        self.assertEqual(status["remote_hash"], "?")
+        self.assertFalse(status["commits_behind"])
+        self.assertFalse(self.repo.check_is_valid())
+
+    async def test_beta_missing_tags_and_first_release(self):
+        self.language("en")
+        self.repo.is_beta = True
+        git(self.client, "tag", "-d", "v1.0.0")
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_status, "no_tag")
+        self.assertFalse(self.repo.is_current())
+        self.assertFalse(self.repo.check_is_valid())
+        git(self.client, "tag", "v1.10.0", self.origin_head)
+        await self.repo.initialize()
+        self.assertEqual(self.repo.upstream_commit, self.origin_head)
+        self.assertEqual(self.repo.git_status, "update_available")
+        self.assertEqual(self.repo._best_tag(
+            "v1.10.0-beta.2\nv1.10.0\nv1.9.0\nv1.10.0-alpha.8"), "v1.10.0")
+        self.assertEqual(self.repo._best_tag(
+            "v1.10.0-beta.2\nv1.10.0-beta.10"), "v1.10.0-beta.10")
+
+    async def test_already_current_reports_completion(self):
+        from unittest.mock import Mock
+        self.language("en")
+        git(self.client, "merge", "--ff-only", "origin-source")
+        deploy = GitDeploy.__new__(GitDeploy)
+        deploy.repo = self.repo
+        deploy.channel = "dev"
+        deploy.notify_status = Mock()
+        deploy.log_info = Mock()
+        deploy._save_state = Mock()
+        self.assertFalse(await deploy.update())
+        deploy.notify_status.assert_called_once_with(
+            "Already up to date", is_complete=True)
+
+    def setup_hard_recovery(self, lang):
+        self.language(lang)
+        self.repo.alias = "KlipperScreen"
+        self.add_mirror()
+        self.commit_marker()
+        self.clones = []
+
+        async def local_clone(cmd, *args):
+            parts = shlex.split(cmd)
+            self.assertEqual(parts[0], "clone")
+            url = parts[-2]
+            self.clones.append(url)
+            if len(self.clones) < 4:
+                raise ServerError("network down")
+            parts[-2] = str(self.mirror)
+            git(self.client, *parts)
+            git(parts[-1], "remote", "set-url", parts[2], url)
+
+        self.repo._run_git_cmd_async = local_clone
+
+    async def test_hard_recovery_validates_before_replacement(self):
+        self.setup_hard_recovery("zh_CN")
+        async with self.repo.clone():
+            await self.repo.initialize(need_fetch=False)
+            self.assertEqual(self.repo.git_status, "current")
+        backups = self.repo._backup_sources()
+        self.assertEqual(self.clones, [
+            str(self.mirror), backups["gitee_backup"],
+            str(self.origin), backups["origin_backup"]])
+        self.assertEqual(git(self.client, "remote", "get-url", "origin"),
+                         str(self.origin))
+        self.assertEqual(git(self.client, "remote", "get-url", "gitee"),
+                         str(self.mirror))
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.marker_head)
+
+    async def test_hard_recovery_restores_original_after_failure(self):
+        self.setup_hard_recovery("en")
+        head = git(self.client, "rev-parse", "HEAD")
+        (self.client / "local.txt").write_text("preserve me")
+        with self.assertRaisesRegex(ServerError, "dependency failure"):
+            async with self.repo.clone():
+                await self.repo.initialize(need_fetch=False)
+                raise ServerError("dependency failure")
+        self.assertEqual(self.clones[0], str(self.origin))
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
+        self.assertEqual((self.client / "local.txt").read_text(), "preserve me")
+
+    async def test_hard_recovery_aborts_when_print_starts(self):
+        self.setup_hard_recovery("zh_CN")
+        def refuse_after_download():
+            if len(self.clones) == 4:
+                raise ServerError("print started")
+        self.repo.cmd_helper.check_update_allowed = refuse_after_download
+        head = git(self.client, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(ServerError, "print started"):
+            async with self.repo.clone():
+                self.fail("Unexpected working tree replacement")
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.client / "screen.py").exists())
+
+    async def test_hard_recovery_rejects_wrong_project(self):
+        self.setup_hard_recovery("en")
+        git(self.client, "bundle", "create", str(self.mirror), "main")
+        head = git(self.client, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(ServerError, "No usable recovery source"):
+            async with self.repo.clone():
+                self.fail("A checkout without screen.py must not be installed")
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), head)
 
     def test_saved_language_overrides_user_setting(self):
         self.config.write_text(

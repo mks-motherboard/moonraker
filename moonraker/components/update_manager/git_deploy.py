@@ -14,12 +14,15 @@ import re
 import logging
 import locale
 import shlex
+import tempfile
+from contextlib import asynccontextmanager
 from ...utils import ServerError
 from .app_deploy import AppDeploy
 
 # Annotation imports
 from typing import (
     TYPE_CHECKING,
+    AsyncIterator,
     Any,
     Tuple,
     Optional,
@@ -49,8 +52,9 @@ class GitDeploy(AppDeploy):
     async def initialize(self) -> Dict[str, Any]:
         storage = await super().initialize()
         self.repo.restore_state(storage)
-        if not self._is_valid:
-            # Recheck a cached failure on startup even within the refresh interval.
+        if not self._is_valid or self.repo.git_status not in (
+                "current", "update_available"):
+            # Recheck old schemas and cached failures on startup.
             self.last_refresh_time = 0.
         if not self.needs_refresh():
             self.repo.log_repo_info()
@@ -68,20 +72,12 @@ class GitDeploy(AppDeploy):
             await self.repo.initialize(need_fetch=need_fetch)
         except Exception:
             self._is_valid = False
+            self._save_state()
             raise
-        self._is_valid = False
-        self.log_info(f"Channel: {self.channel}")
-        if not self.repo.check_is_valid():
-            self.log_info("Repo validation check failed")
-            if self.server.is_debug_enabled():
-                self._is_valid = True
-                self.log_info(
-                    "Repo debug enabled, overriding validity checks")
-            else:
-                self.log_info("Updates on repo disabled")
-        else:
-            self._is_valid = True
-            self.log_info("Validity check for git repo passed")
+        # A debug deployment must also respect a detached HEAD, incompatible
+        # history and unavailable beta tags when writing to the worktree.
+        self._is_valid = self.repo.check_is_valid()
+        self.log_info(f"Channel: {self.channel}, git status: {self.repo.git_status}")
         self._save_state()
 
     async def update(self) -> bool:
@@ -90,21 +86,23 @@ class GitDeploy(AppDeploy):
         # may have changed since the last status request.
         await self._update_repo_state()
         if not self._is_valid:
-            raise self.log_exc("Update aborted, repo not valid", False)
+            raise self.log_exc(
+                f"Update aborted, repository status: {self.repo.git_status}", False)
         if self.repo.is_dirty():
             raise self.log_exc(
                 "Update aborted, repo has been modified", False)
         if self.repo.is_current():
-            # No need to update
+            self.notify_status("Already up to date", is_complete=True)
             return False
         self.cmd_helper.notify_update_response(
             f"Updating Application {self.name}...")
         dep_info = await self._collect_dependency_info()
         await self._pull_repo()
-        # Check Semantic Versions
+        self.cmd_helper.check_update_allowed()
         await self._update_dependencies(dep_info)
         # Refresh local repo state
         await self._update_repo_state(need_fetch=False)
+        self.cmd_helper.check_update_allowed()
         await self.restart_service()
         self.notify_status("Update Finished...", is_complete=True)
         return True
@@ -115,22 +113,40 @@ class GitDeploy(AppDeploy):
                       ) -> None:
         self.notify_status("Attempting Repo Recovery...")
         dep_info = await self._collect_dependency_info()
+        self.cmd_helper.check_update_allowed()
         if hard:
-            await self.repo.clone()
-            await self._update_repo_state()
+            try:
+                async with self.repo.clone():
+                    await self._finish_recovery(dep_info, force_dep_update)
+            except Exception:
+                self._is_valid = False
+                self._save_state()
+                raise
         else:
-            # Do not reset to an old cached ref after a failed source refresh.
+            # Only explicit soft recovery may reset to a freshly checked ref.
             await self._update_repo_state()
+            if (self.repo.git_status in ("ahead", "detached", "no_tag")
+                    or (self.repo.diverged and
+                        self.repo.git_remote in self.repo._backup_sources())):
+                raise self.server.error(
+                    f"Cannot reset repository: {self.repo.git_status}")
             self.notify_status("Resetting Git Repo...")
+            self.cmd_helper.check_update_allowed()
             await self.repo.reset()
-            await self._update_repo_state()
+            await self._finish_recovery(dep_info, force_dep_update)
+        self.notify_status("Reinstall Complete", is_complete=True)
 
+    async def _finish_recovery(
+        self, dep_info: Dict[str, Any], force_dep_update: bool
+    ) -> None:
+        await self._update_repo_state(need_fetch=False)
         if self.repo.is_dirty() or not self._is_valid:
             raise self.server.error(
                 "Recovery attempt failed, repo state not pristine", 500)
+        self.cmd_helper.check_update_allowed()
         await self._update_dependencies(dep_info, force=force_dep_update)
+        self.cmd_helper.check_update_allowed()
         await self.restart_service()
-        self.notify_status("Reinstall Complete", is_complete=True)
 
     async def reinstall(self):
         # Clear the persistent storage prior to a channel swap.
@@ -157,6 +173,7 @@ class GitDeploy(AppDeploy):
             if self.repo.is_detached() or await self.repo.check_diverged():
                 raise self.server.error(
                     "Repo has diverged or HEAD is detached; manual recovery required")
+            self.cmd_helper.check_update_allowed()
             await self.repo.pull()
         except Exception as e:
             if self.repo.repo_corrupt:
@@ -284,7 +301,6 @@ class GitRepo:
         self.git_path = git_path
         git_dir = git_path.parent
         git_base = git_path.name
-        self.backup_path = git_dir.joinpath(f".{git_base}_repo_backup")
         self.origin_url = origin_url
         if not self.origin_url.endswith(".git"):
             self.origin_url += ".git"
@@ -310,29 +326,19 @@ class GitRepo:
         data_path = pathlib.Path(self.server.get_app_args()["data_path"])
         self.screen_config_path = data_path.joinpath("config", "KlipperScreen.conf")
 
-    def _backup_sources(self) -> Dict[str, str]:
+    def _mks_project(self) -> Optional[str]:
         names = (self.alias.lower(), self.git_path.name.lower())
-        project = next((p for name in names for p in MKS_PROJECTS
-                        if p.lower() == name), None)
+        return next((p for name in names for p in MKS_PROJECTS
+                     if p.lower() == name), None)
+
+    def _backup_sources(self) -> Dict[str, str]:
+        project = self._mks_project()
         if project is None:
             return {}
         return {f"{name}_backup": f"https://{host}/mks-motherboard/{project}"
                 for name, host in MKS_HOSTS.items()}
 
-    async def _select_remote(self, need_fetch: bool) -> None:
-        # Do not change the branch's Git tracking configuration. Use the same
-        # selected remote for fetch, version comparison, pull and soft recovery.
-        remotes = (await self.remote("")).splitlines()
-        previous_remote = self.git_remote
-        tracked = previous_remote
-        if not self.head_detached and not set(remotes).intersection(MKS_HOSTS):
-            try:
-                tracked = await self.get_config_item(
-                    f"branch.{self.git_branch}.remote")
-            except self.cmd_helper.scmd_error as err:
-                if err.return_code != 1:
-                    raise
-                tracked = "?"
+    def _source_order(self, remotes: List[str]) -> List[str]:
         config_path = self.screen_config_path
         if not config_path.is_file():
             config_path = config_path.with_name("klipperscreen.conf")
@@ -341,14 +347,32 @@ class GitRepo:
             language = locale.getlocale()[0] or ""
         chinese = language.lower().replace("-", "_").split("_")[0] == "zh"
         preferred = ("gitee", "origin") if chinese else ("origin", "gitee")
-        backups = self._backup_sources()
         candidates = []
-        if any(name in remotes for name in preferred):
-            for name in preferred:
-                if name in remotes:
-                    candidates.append(name)
-                if backups:
-                    candidates.append(f"{name}_backup")
+        backups = self._backup_sources()
+        for name in preferred:
+            if name in remotes:
+                candidates.append(name)
+            if backups:
+                candidates.append(f"{name}_backup")
+        return candidates
+
+    async def _select_remote(self, need_fetch: bool) -> None:
+        # Keep the branch tracking configuration intact.
+        remotes = (await self.remote("")).splitlines()
+        previous_remote = self.git_remote
+        tracked = previous_remote
+        candidates = []
+        if set(remotes).intersection(MKS_HOSTS):
+            candidates = self._source_order(remotes)
+        elif not self.head_detached:
+            try:
+                tracked = await self.get_config_item(
+                    f"branch.{self.git_branch}.remote")
+            except self.cmd_helper.scmd_error as err:
+                if err.return_code != 1:
+                    raise
+                tracked = "?"
+        backups = self._backup_sources()
         if not candidates and tracked in remotes:
             candidates.append(tracked)
         if not need_fetch and previous_remote in candidates:
@@ -364,6 +388,7 @@ class GitRepo:
         # A diverged source may be used for explicit soft recovery, never for
         # automatic updates. Try the other configured source first.
         diverged_source: Optional[Tuple[str, str]] = None
+        self._sources_unavailable = False
         last_error: Optional[Exception] = None
         seen = set()
         for remote in candidates:
@@ -392,7 +417,8 @@ class GitRepo:
                             retries=1)
                 if not await self.check_diverged():
                     break
-                if diverged_source is None and remote not in backups:
+                if diverged_source is None or (
+                        diverged_source[0] in backups and remote not in backups):
                     diverged_source = (remote, self.upstream_url)
                 logging.info(f"Git Repo {self.alias}: "
                              f"{remote}/{self.git_branch} has diverged")
@@ -404,6 +430,7 @@ class GitRepo:
                              f"Update source {remote} unavailable")
         else:
             if diverged_source is None:
+                self._sources_unavailable = True
                 raise self.server.error(
                     f"Git Repo {self.alias}: No usable update source") from last_error
             self.git_remote, self.upstream_url = diverged_source
@@ -415,7 +442,7 @@ class GitRepo:
             except ServerError:
                 logging.info(f"Git Repo {self.alias}: Cannot read origin URL")
         logging.info(f"Git Repo {self.alias}: Update source "
-                     f"{self.git_remote}/{self.git_branch} (language={language or 'default'})")
+                     f"{self.git_remote}/{self.git_branch}")
 
     async def _has_remote_branch(self) -> bool:
         async with self.git_operation_lock:
@@ -430,6 +457,8 @@ class GitRepo:
         return True
 
     def restore_state(self, storage: Dict[str, Any]) -> None:
+        self.git_status: str = storage.get("git_status", "invalid")
+        self._sources_unavailable = False
         self.valid_git_repo: bool = storage.get('repo_valid', False)
         self.git_owner: str = storage.get('git_owner', "?")
         self.git_repo_name: str = storage.get('git_repo_name', "?")
@@ -457,6 +486,7 @@ class GitRepo:
 
     def get_persistent_data(self) -> Dict[str, Any]:
         return {
+            'git_status': self.git_status,
             'repo_valid': self.valid_git_repo,
             'git_owner': self.git_owner,
             'git_repo_name': self.git_repo_name,
@@ -486,12 +516,12 @@ class GitRepo:
                 return
         self.initialized = False
         self.init_evt = asyncio.Event()
+        self._sources_unavailable = False
         self.git_messages.clear()
         try:
             await self.update_repo_status()
             self._verify_repo()
             await self._select_remote(need_fetch)
-            self.diverged = await self.check_diverged()
 
             # Populate list of current branches
             blist = await self.list_branches()
@@ -527,6 +557,22 @@ class GitRepo:
 
             # Get Commits Behind
             self.commits_behind = []
+            self.diverged = False
+            if self.head_detached:
+                self.git_status = "detached"
+            elif self.upstream_commit == "?":
+                self.git_status = "no_tag"
+            elif self.is_current():
+                self.git_status = "current"
+            elif await self._is_ancestor("HEAD", self.upstream_commit):
+                self.git_status = "update_available"
+            elif await self._is_ancestor(self.upstream_commit, "HEAD"):
+                self.git_status = "ahead"
+            else:
+                self.diverged = True
+                self.git_status = "diverged"
+            if self.dirty and self.git_status in ("current", "update_available"):
+                self.git_status = "dirty"
             cbh = await self.get_commits_behind()
             if cbh:
                 tagged_commits = await self.get_tagged_commits()
@@ -542,6 +588,16 @@ class GitRepo:
             # self._check_warnings()
             self.log_repo_info()
         except Exception:
+            if self.repo_corrupt:
+                self.git_status = "corrupt"
+            elif self.valid_git_repo and self.head_detached:
+                self.git_status = "detached"
+            elif self._sources_unavailable:
+                self.git_status = "unavailable"
+            else:
+                self.git_status = "invalid"
+            self.upstream_commit = self.upstream_version = "?"
+            self.commits_behind = []
             logging.exception(f"Git Repo {self.alias}: Initialization failure")
             raise
         else:
@@ -629,44 +685,24 @@ class GitRepo:
         self.current_version, self.upstream_version = versions
 
     async def _get_beta_versions(self, current_version: str) -> None:
-        upstream_commit, upstream_tag = await self._parse_latest_tag()
-        ver_match = self.tag_r.match(current_version)
-        current_tag = "?"
-        if ver_match:
-            current_tag = ver_match.group(1)
-        elif upstream_tag != "?":
-            count = await self.rev_list(f"{upstream_tag}..HEAD --count")
-            full_ver = f"{upstream_tag}-{count}-g{current_version}-shallow"
-            self.full_version_string = full_ver
-            current_tag = upstream_tag
-        self.upstream_commit = upstream_commit
-        if current_tag == upstream_tag:
-            self.upstream_commit = self.current_commit
-        self.current_version = current_tag
-        self.upstream_version = upstream_tag
+        self.upstream_commit, self.upstream_version = await self._parse_latest_tag()
+        match = self.tag_r.match(current_version)
+        self.current_version = match.group(1) if match else "?"
 
     async def _parse_latest_tag(self) -> Tuple[str, str]:
-        commit = tag = "?"
-        try:
-            async with self.git_operation_lock:
-                tags = await self._run_git_cmd(
-                    f"for-each-ref --merged={self.git_remote}/{self.git_branch} "
-                    "--sort=-version:refname --sort=-creatordate "
-                    "--format='%(refname:short)' refs/tags")
-            tag = next((name for name in tags.splitlines()
-                        if self.tag_r.fullmatch(name)), "?")
-            if tag == "?":
-                return "?", "?"
-            commit = await self.rev_parse(f"{tag}^{{commit}}")
-        except Exception:
-            pass
-        else:
-            tag_match = self.tag_r.match(tag)
-            if tag_match is not None:
-                tag = tag_match.group(1)
-            else:
-                tag = "?"
+        async with self.git_operation_lock:
+            tags = await self._run_git_cmd(
+                f"for-each-ref --merged={self.git_remote}/{self.git_branch} "
+                "--format='%(refname:short)' refs/tags")
+        tag = self._best_tag(tags)
+        if not tag:
+            return "?", "?"
+        commit = await self.rev_parse(f"refs/tags/{tag}^{{commit}}")
         return commit, tag
+
+    def _best_tag(self, tags: str) -> Optional[str]:
+        valid = (t for t in tags.splitlines() if self.tag_r.fullmatch(t))
+        return max(valid, key=self._convert_semver, default=None)
 
     async def wait_for_init(self) -> None:
         if self.init_evt is not None:
@@ -689,7 +725,8 @@ class GitRepo:
                 self.git_messages.clear()
                 try:
                     resp: Optional[str] = await self._run_git_cmd(
-                        "status -u no", retries=1)
+                        "status -u no", retries=1,
+                        env=dict(os.environ, LC_ALL="C"))
                 except Exception:
                     retries -= 1
                     resp = None
@@ -725,23 +762,21 @@ class GitRepo:
             self.valid_git_repo = True
             return True
 
-    async def check_diverged(self) -> bool:
-        self._verify_repo(check_remote=True)
+    async def _is_ancestor(self, older: str, newer: str) -> bool:
         async with self.git_operation_lock:
-            if self.head_detached:
-                return False
-            cmd = (
-                "merge-base --is-ancestor HEAD "
-                f"{self.git_remote}/{self.git_branch}"
-            )
             try:
-                await self._run_git_cmd(cmd, retries=1)
+                await self._run_git_cmd(
+                    f"merge-base --is-ancestor {older} {newer}", retries=1)
             except self.cmd_helper.scmd_error as err:
                 if err.return_code == 1:
-                    return True
-                # Missing or broken refs are not evidence of compatible history.
+                    return False
                 raise
-            return False
+            return True
+
+    async def check_diverged(self) -> bool:
+        self._verify_repo(check_remote=True)
+        return not self.head_detached and not await self._is_ancestor(
+            "HEAD", f"refs/remotes/{self.git_remote}/{self.git_branch}")
 
     def log_repo_info(self) -> None:
         warnings = ""
@@ -791,7 +826,8 @@ class GitRepo:
     def check_is_valid(self):
         return (self.initialized and self.valid_git_repo and
                 self.git_remote != "?" and not self.head_detached and
-                not self.diverged)
+                self.git_status in ("current", "update_available", "dirty") and
+                not self.diverged and self.upstream_commit != "?")
 
     def _verify_repo(self, check_remote: bool = False) -> None:
         if not self.valid_git_repo:
@@ -806,9 +842,10 @@ class GitRepo:
         if self.git_remote == "?" or self.git_branch == "?":
             raise self.server.error("Cannot reset, unknown remote/branch")
         async with self.git_operation_lock:
-            reset_cmd = f"reset --hard {self.git_remote}/{self.git_branch}"
-            if self.is_beta:
-                reset_cmd = f"reset --hard {self.upstream_commit}"
+            if (not self.initialized or self.upstream_commit == "?"
+                    or self.git_status in ("ahead", "detached", "no_tag")):
+                raise self.server.error("No verified recovery commit")
+            reset_cmd = f"reset --hard {self.upstream_commit}"
             await self._run_git_cmd(reset_cmd, retries=2)
             self.repo_corrupt = False
 
@@ -830,10 +867,9 @@ class GitRepo:
 
     async def pull(self) -> None:
         self._verify_repo()
-        if self.head_detached:
+        if not self.check_is_valid() or self.dirty:
             raise self.server.error(
-                f"Git Repo {self.alias}: Cannot perform pull on a "
-                "detached HEAD")
+                f"Git Repo {self.alias}: Cannot update, status {self.git_status}")
         async with self.git_operation_lock:
             # Both channels integrate exactly the commit already fetched and
             # verified. Another pull could use a legacy fetch refspec or a
@@ -892,36 +928,145 @@ class GitRepo:
         async with self.git_operation_lock:
             await self._run_git_cmd("fsck --full", timeout=300., retries=1)
 
-    async def clone(self) -> None:
-        async with self.git_operation_lock:
-            if self.recovery_url == "?":
-                raise self.server.error(
-                    "Recovery url has not been detected, clone aborted"
-                )
-            self.cmd_helper.notify_update_response(
-                f"Git Repo {self.alias}: Starting Clone Recovery...")
-            event_loop = self.server.get_event_loop()
-            if self.backup_path.exists():
-                await event_loop.run_in_thread(shutil.rmtree, self.backup_path)
-            await self._check_lock_file_exists(remove=True)
-            git_cmd = f"clone {self.recovery_url} {self.backup_path}"
+    async def _recovery_sources(self) -> Dict[str, str]:
+        # Hard recovery must still work when status or object traversal fails.
+        remotes: Dict[str, str] = {}
+        if self.git_path.joinpath(".git").exists():
+            for name in MKS_HOSTS:
+                try:
+                    url = await self._run_git_cmd(
+                        f"remote get-url {name}", retries=1)
+                except ServerError:
+                    continue
+                if url.strip():
+                    remotes[name] = url.strip()
+        if not remotes and self.recovery_url != "?":
+            remotes["origin"] = self.recovery_url
+        if not remotes and not self._mks_project():
+            remotes["origin"] = self.origin_url
+        return remotes
+
+    async def _stage_recovery(
+        self, path: pathlib.Path, branch: str, name: str, url: str,
+        remotes: Dict[str, str]
+    ) -> None:
+        # Never reuse a partially cloned candidate or validate against refs
+        # left behind in the broken working tree.
+        primary = name.split("_", 1)[0]
+        quoted = shlex.quote(str(path))
+        cmd = (f"clone --origin {primary} --branch {shlex.quote(branch)} "
+               f"-- {shlex.quote(url)} {quoted}")
+        await self._run_git_cmd_async(cmd, 1, False, False)
+
+        async def staged_git(args: str) -> str:
+            return (await self.cmd_helper.run_cmd_with_response(
+                f"git -C {quoted} {args}", retries=1, timeout=60.)).strip()
+
+        if await staged_git("symbolic-ref HEAD") != f"refs/heads/{branch}":
+            raise self.server.error("Unexpected recovery branch")
+        if self.is_beta:
+            tags = await staged_git(
+                "for-each-ref --merged=HEAD --format='%(refname:short)' refs/tags")
+            tag = self._best_tag(tags)
+            if not tag:
+                raise self.server.error("No beta release tag on recovery branch")
+            await staged_git(f"reset --hard refs/tags/{tag}")
+        project = self._mks_project()
+        if project is not None:
+            marker = MKS_PROJECTS[project]
+            if (await staged_git(f"cat-file -t HEAD:{marker}") != "blob"
+                    or not path.joinpath(marker).is_file()):
+                raise self.server.error("Wrong recovery project")
+        if await staged_git("status --porcelain -uno"):
+            raise self.server.error("Recovery checkout is not clean")
+
+        # Retain both configured primary URLs even when a backup was used.
+        # Move the backup's tracking ref out of the primary's namespace.
+        if name != primary:
+            ref = shlex.quote(f"refs/remotes/{primary}/{branch}")
+            backup_ref = shlex.quote(f"refs/remotes/{name}/{branch}")
+            await staged_git(f"update-ref {backup_ref} {ref}")
+            if primary in remotes:
+                await staged_git(f"remote remove {primary}")
+        for remote, source in remotes.items():
+            if name != remote:
+                await staged_git(f"remote add {remote} {shlex.quote(source)}")
+        if name != primary and primary in remotes:
+            await staged_git(
+                f"config {shlex.quote('branch.' + branch + '.remote')} {primary}")
+            await staged_git(
+                f"config {shlex.quote('branch.' + branch + '.merge')} "
+                f"{shlex.quote('refs/heads/' + branch)}")
+
+    @asynccontextmanager
+    async def clone(self) -> AsyncIterator[None]:
+        """Swap only a validated checkout. Roll back a failed recovery."""
+        previous = self.get_persistent_data()
+        root = pathlib.Path(tempfile.mkdtemp(
+            prefix=f".{self.git_path.name}_recovery_", dir=str(self.git_path.parent)))
+        original = root / "original"
+        event_loop = self.server.get_event_loop()
+        completed = False
+        try:
+            async with self.git_operation_lock:
+                remotes = await self._recovery_sources()
+                sources = {**remotes, **self._backup_sources()}
+                branch = self.primary_branch
+                if self.git_branch != "?" and not self.head_detached:
+                    branch = self.git_branch
+                seen = set()
+                for name in self._source_order(list(remotes)):
+                    url = sources[name]
+                    key = re.sub(r"(?:\.git)?/$|\.git$", "", url)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    self.cmd_helper.check_update_allowed()
+                    stage = root / name
+                    try:
+                        await self._stage_recovery(stage, branch, name, url, remotes)
+                    except ServerError:
+                        logging.info(f"Git Repo {self.alias}: recovery "
+                                     f"source {name} failed validation or clone")
+                        continue
+                    break
+                else:
+                    raise self.server.error("No usable recovery source")
+
+                self.cmd_helper.check_update_allowed()
+                if self.git_path.exists():
+                    self.git_path.rename(original)
+                try:
+                    stage.rename(self.git_path)
+                except BaseException:
+                    if original.exists():
+                        original.rename(self.git_path)
+                    raise
+                self.repo_corrupt = False
+                self.git_remote = name
             try:
-                await self._run_git_cmd_async(git_cmd, 1, False, False)
-            except Exception as e:
-                self.cmd_helper.notify_update_response(
-                    f"Git Repo {self.alias}: Git Clone Failed")
-                raise self.server.error("Git Clone Error") from e
-            if self.git_path.exists():
-                await event_loop.run_in_thread(shutil.rmtree, self.git_path)
-            await event_loop.run_in_thread(
-                shutil.move, str(self.backup_path), str(self.git_path))
-            self.repo_corrupt = False
-            self.cmd_helper.notify_update_response(
-                f"Git Repo {self.alias}: Git Clone Complete")
+                yield
+            except BaseException:
+                self.git_path.rename(stage)
+                if original.exists():
+                    original.rename(self.git_path)
+                self.restore_state(previous)
+                self.initialized = False
+                raise
+            completed = True
+        finally:
+            # Never remove the only remaining copy if rollback itself fails.
+            if completed or not original.exists():
+                try:
+                    await event_loop.run_in_thread(shutil.rmtree, root)
+                except OSError:
+                    logging.exception("Unable to clean Git recovery staging area")
+            else:
+                logging.error(f"Original Git checkout retained at {original}")
 
     async def get_commits_behind(self) -> List[Dict[str, Any]]:
         self._verify_repo()
-        if self.is_current():
+        if self.is_current() or self.upstream_commit == "?":
             return []
         async with self.git_operation_lock:
             if self.is_beta:
@@ -961,6 +1106,7 @@ class GitRepo:
 
     def get_repo_status(self) -> Dict[str, Any]:
         return {
+            'git_status': self.git_status,
             'detected_type': "git_repo",
             'remote_alias': self.git_remote,
             'branch': self.git_branch,
@@ -993,7 +1139,7 @@ class GitRepo:
         return self.dirty
 
     def is_current(self) -> bool:
-        return self.current_commit == self.upstream_commit
+        return self.current_commit != '?' and self.current_commit == self.upstream_commit
 
     def _convert_semver(self, version: str) -> List[int]:
         ver_match = self.tag_r.match(version)
@@ -1008,7 +1154,8 @@ class GitRepo:
             while len(base_ver) < 3:
                 base_ver.append(0)
             base_ver.append({"alpha": 0, "beta": 1}.get(ver_match.group(3), 2))
-            base_ver.append(int(ver_match.group(5)[1:]))
+            base_ver.append(int((ver_match.group(4) or ".0")[1:]))
+            base_ver.append(int((ver_match.group(5) or "-0")[1:]))
         except Exception:
             return []
         return base_ver
@@ -1080,7 +1227,7 @@ class GitRepo:
         env = os.environ.copy()
         env.update(GIT_ENV_VARS)
         if need_git_path:
-            git_cmd = f"git -C {self.git_path} {cmd}"
+            git_cmd = f"git -C {shlex.quote(str(self.git_path))} {cmd}"
         else:
             git_cmd = f"git {cmd}"
         scmd = self.cmd_helper.build_shell_command(
@@ -1169,7 +1316,7 @@ class GitRepo:
                            ) -> str:
         try:
             return await self.cmd_helper.run_cmd_with_response(
-                f"git -C {self.git_path} {git_args}",
+                f"git -C {shlex.quote(str(self.git_path))} {git_args}",
                 timeout=timeout, retries=retries, env=env, sig_idx=2)
         except self.cmd_helper.scmd_error as e:
             stdout = e.stdout.decode().strip()
