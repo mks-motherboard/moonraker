@@ -6,9 +6,10 @@ import tempfile
 import unittest
 
 from moonraker.components.update_manager.git_deploy import GitRepo, read_screen_language
+from moonraker.utils import ServerError
 
 
-class GitError(Exception):
+class GitError(ServerError):
     def __init__(self, result):
         self.return_code = result.returncode
         super().__init__(result.stderr)
@@ -38,7 +39,7 @@ class LocalHelper:
         return False
 
     def error(self, message):
-        return RuntimeError(message)
+        return ServerError(message)
 
 
 class LocalGitRepo(GitRepo):
@@ -47,6 +48,8 @@ class LocalGitRepo(GitRepo):
         super().__init__(*args)
         self.remote_heads = {}
         self.transport_commands = []
+        self.failed_remotes = set()
+        self.corrupt_remotes = set()
 
     async def _run_git_cmd(self, git_args, **kwargs):
         return git(self.git_path, *shlex.split(git_args))
@@ -54,16 +57,26 @@ class LocalGitRepo(GitRepo):
     async def _run_git_cmd_async(self, cmd, *args, **kwargs):
         self.transport_commands.append(cmd)
         parts = shlex.split(cmd)
-        if parts[0] == "fetch":
-            remote = parts[1]
-            for branch, head in self.remote_heads[remote].items():
-                git(self.git_path, "update-ref", f"refs/remotes/{remote}/{branch}", head)
-        elif parts[0] == "pull":
-            assert parts[:3] == ["pull", "--ff-only", "--progress"]
-            remote, branch = parts[3:]
-            git(self.git_path, "merge", "--ff-only", f"refs/remotes/{remote}/{branch}")
-        else:
+        if parts[0] != "fetch":
             raise AssertionError(f"Unexpected transport command: {cmd}")
+        remote = parts[1]
+        if remote in self.corrupt_remotes:
+            self.repo_corrupt = True
+            raise ServerError("object is corrupt")
+        if remote in self.failed_remotes:
+            raise ServerError("remote unavailable")
+        # Model Git's explicit refmap, not the configured legacy refspec.
+        assert parts[2:5] == ["--prune", "--progress", "--refmap="]
+        assert parts[5] == f"+refs/heads/*:refs/remotes/{remote}/*"
+        prefix = f"refs/remotes/{remote}/"
+        heads = self.remote_heads[remote]
+        for ref in git(self.git_path, "for-each-ref", "--format=%(refname)",
+                       prefix).splitlines():
+            if ref[len(prefix):] not in heads:
+                git(self.git_path, "update-ref", "-d", ref)
+        for branch, head in heads.items():
+            git(self.git_path, "update-ref", prefix + branch, head)
+
 
 
 class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
@@ -117,7 +130,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.repo.upstream_commit, self.origin_head)
         await self.repo.pull()
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.origin_head)
-        self.assertIn("pull --ff-only --progress origin main", self.repo.transport_commands)
+        self.assertEqual(len(self.repo.transport_commands), 1)
 
     async def test_chinese_mirror_uses_same_branch_and_hash(self):
         self.add_mirror()
@@ -130,7 +143,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.repo.recovery_url, str(self.origin))
         await self.repo.pull()
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.mirror_head)
-        self.assertIn("pull --ff-only --progress gitee main", self.repo.transport_commands)
+        self.assertEqual(len(self.repo.transport_commands), 1)
         self.assertEqual(git(self.client, "config", "branch.main.remote"), "origin")
 
     async def test_language_switch_without_restart(self):
@@ -142,6 +155,105 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         await self.repo.initialize()
         self.assertEqual(self.repo.git_remote, "origin")
         self.assertEqual(self.repo.upstream_commit, self.origin_head)
+
+    async def test_only_gitee_with_stale_origin_tracking(self):
+        self.add_mirror()
+        git(self.client, "remote", "remove", "origin")
+        git(self.client, "config", "branch.main.remote", "origin")
+        # Existing machines may have this historical mapping.
+        git(self.client, "config", "remote.gitee.fetch",
+            "+refs/heads/*:refs/remotes/origin/*")
+        for language in ("zh_CN", "en"):
+            with self.subTest(language=language):
+                self.language(language)
+                await self.repo.initialize()
+                self.assertTrue(self.repo.check_is_valid())
+                self.assertEqual(self.repo.git_remote, "gitee")
+                self.assertEqual(self.repo.upstream_commit, self.mirror_head)
+                self.assertEqual(self.repo.recovery_url, str(self.mirror))
+        self.assertEqual(git(self.client, "config", "remote.gitee.fetch"),
+                         "+refs/heads/*:refs/remotes/origin/*")
+        self.assertEqual(git(self.client, "config", "branch.main.remote"),
+                         "origin")
+        await self.repo.pull()
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.mirror_head)
+
+    async def test_only_gitee_without_tracking_configuration(self):
+        self.add_mirror()
+        git(self.client, "remote", "remove", "origin")
+        self.language("en")
+        await self.repo.initialize()
+        self.assertTrue(self.repo.check_is_valid())
+        self.assertEqual(self.repo.git_remote, "gitee")
+
+    async def test_english_origin_only(self):
+        self.language("en")
+        await self.repo.initialize()
+        self.assertTrue(self.repo.check_is_valid())
+        self.assertEqual(self.repo.git_remote, "origin")
+
+    async def test_dual_source_legacy_refs_stay_separate(self):
+        self.add_mirror()
+        git(self.client, "config", "remote.gitee.fetch",
+            "+refs/heads/*:refs/remotes/origin/*")
+        git(self.client, "config", "branch.main.remote", "gitee")
+        self.language("en")
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_remote, "origin")
+        self.language("zh-HK")
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_remote, "gitee")
+        self.assertEqual(git(self.client, "rev-parse", "origin/main"),
+                         self.origin_head)
+        self.assertEqual(git(self.client, "rev-parse", "gitee/main"),
+                         self.mirror_head)
+        self.assertEqual(git(self.client, "config", "remote.gitee.fetch"),
+                         "+refs/heads/*:refs/remotes/origin/*")
+        # The refresh after merge must keep using the chosen source.
+        self.language("en")
+        await self.repo.pull()
+        await self.repo.initialize(need_fetch=False)
+        self.assertEqual(self.repo.git_remote, "gitee")
+        self.assertEqual(len(self.repo.transport_commands), 2)
+
+    async def test_no_remote_is_invalid(self):
+        git(self.client, "remote", "remove", "origin")
+        self.language("en")
+        with self.assertRaises(ServerError):
+            await self.repo.initialize()
+        self.assertFalse(self.repo.check_is_valid())
+        self.assertEqual(self.repo.git_remote, "?")
+
+    async def test_preferred_fetch_failure_falls_back(self):
+        self.add_mirror()
+        for lang, failed, expected in (("zh_CN", "gitee", "origin"),
+                                       ("en", "origin", "gitee")):
+            with self.subTest(lang=lang):
+                self.language(lang)
+                self.repo.failed_remotes = {failed}
+                await self.repo.initialize()
+                self.assertEqual(self.repo.git_remote, expected)
+                self.assertTrue(self.repo.check_is_valid())
+
+    async def test_corruption_does_not_trigger_source_fallback(self):
+        self.add_mirror()
+        self.language("zh_CN")
+        self.repo.corrupt_remotes = {"gitee"}
+        with self.assertRaises(ServerError):
+            await self.repo.initialize()
+        self.assertFalse(self.repo.check_is_valid())
+        self.assertEqual(len(self.repo.transport_commands), 1)
+        self.assertTrue(self.repo.repo_corrupt)
+
+    def test_network_error_is_not_object_corruption(self):
+        self.assertFalse(self.repo._is_object_corruption(
+            "fatal: Could not read from remote repository"))
+        self.assertFalse(self.repo._is_object_corruption(
+            "fatal: Authentication failed"))
+        self.assertTrue(self.repo._is_object_corruption(
+            "fatal: loose object abc is corrupt"))
+        self.assertTrue(self.repo._is_object_corruption(
+            "error: object file abc is empty"))
 
     async def test_mirror_missing_branch(self):
         self.add_mirror()

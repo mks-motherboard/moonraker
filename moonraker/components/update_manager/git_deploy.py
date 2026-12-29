@@ -13,6 +13,8 @@ import shutil
 import re
 import logging
 import locale
+import shlex
+from ...utils import ServerError
 from .app_deploy import AppDeploy
 
 # Annotation imports
@@ -303,49 +305,61 @@ class GitRepo:
                 if err.return_code != 1:
                     raise
                 tracked = "?"
-        fallback = tracked if tracked in remotes else "origin"
-        if fallback == "gitee" and "origin" in remotes:
-            fallback = "origin"
-        if fallback not in remotes:
-            raise self.server.error(f"Git Repo {self.alias}: No valid git remote detected")
         config_path = self.screen_config_path
         if not config_path.is_file():
             config_path = config_path.with_name("klipperscreen.conf")
         language = read_screen_language(config_path)
         if language in ("", "system_lang"):
             language = locale.getlocale()[0] or ""
-        chinese = language.startswith(("zh_CN", "zh_TW"))
-        preferred = fallback
-        if chinese and "gitee" in remotes:
-            preferred = "gitee"
+        chinese = language.lower().replace("-", "_").split("_")[0] == "zh"
+        preferred = ("gitee", "origin") if chinese else ("origin", "gitee")
+        candidates = [remote for remote in preferred if remote in remotes]
+        if not candidates and tracked in remotes:
+            candidates.append(tracked)
         if not need_fetch and previous_remote in remotes:
             # The post-update refresh must keep the source just used by pull.
-            preferred = previous_remote
-        self.git_remote = preferred
-        self.upstream_url = await self.remote(f"get-url {preferred}")
-        # Hard recovery must use the actual origin, not replace it with a mirror.
-        self.recovery_url = (await self.remote("get-url origin")
-                             if "origin" in remotes else self.upstream_url)
-        # A Gitee mirror is intentional; never rewrite it to the GitHub URL.
-        if preferred != "gitee" and await self._check_moved_origin():
+            candidates = [previous_remote]
+        else:
             need_fetch = True
-        if need_fetch:
-            await self.fetch()
-        has_branch = await self._has_remote_branch()
-        # A lagging mirror may not contain the installed revision yet. Fall
-        # back to the tracked source only after rechecking its actual history.
-        if preferred != fallback and (not has_branch or await self.check_diverged()):
-            logging.info(f"Git Repo {self.alias}: {preferred}/{self.git_branch} "
-                         f"missing or incompatible, using {fallback}")
-            self.git_remote = fallback
-            self.upstream_url = await self.remote(f"get-url {fallback}")
-            if fallback != "gitee":
-                await self._check_moved_origin()
-            await self.fetch()
-            has_branch = await self._has_remote_branch()
-        if not has_branch:
-            raise self.server.error(f"Git Repo {self.alias}: Remote branch "
-                                    f"{self.git_remote}/{self.git_branch} not found")
+        if not candidates:
+            self.git_remote = self.upstream_url = self.recovery_url = "?"
+            raise self.server.error(
+                f"Git Repo {self.alias}: No valid git remote detected")
+
+        # A diverged source may be used for explicit soft recovery, never for
+        # automatic updates. Try the other configured source first.
+        diverged_source: Optional[Tuple[str, str]] = None
+        last_error: Optional[Exception] = None
+        for remote in candidates:
+            self.git_remote = remote
+            try:
+                self.upstream_url = await self.remote(
+                    f"get-url {shlex.quote(remote)}")
+                # A Gitee mirror is intentional; do not rewrite its URL.
+                moved = remote == "origin" and await self._check_moved_origin()
+                if need_fetch or moved:
+                    await self.fetch()
+                if not await self._has_remote_branch():
+                    raise self.server.error(
+                        f"Remote branch {remote}/{self.git_branch} not found")
+                if not await self.check_diverged():
+                    break
+                if diverged_source is None:
+                    diverged_source = (remote, self.upstream_url)
+                logging.info(f"Git Repo {self.alias}: "
+                             f"{remote}/{self.git_branch} has diverged")
+            except ServerError as err:
+                if self.repo_corrupt:
+                    raise
+                last_error = err
+                logging.info(f"Git Repo {self.alias}: "
+                             f"Update source {remote} unavailable")
+        else:
+            if diverged_source is None:
+                raise self.server.error(
+                    f"Git Repo {self.alias}: No usable update source") from last_error
+            self.git_remote, self.upstream_url = diverged_source
+        # Retain the canonical origin for explicit hard recovery when present.
         self.recovery_url = (await self.remote("get-url origin")
                              if "origin" in remotes else self.upstream_url)
         logging.info(f"Git Repo {self.alias}: Update source "
@@ -668,7 +682,7 @@ class GitRepo:
                 f"{self.git_remote}/{self.git_branch}"
             )
             try:
-                await self._run_git_cmd(cmd, retries=1, corrupt_msg="error: ")
+                await self._run_git_cmd(cmd, retries=1)
             except self.cmd_helper.scmd_error as err:
                 if err.return_code == 1:
                     return True
@@ -722,7 +736,9 @@ class GitRepo:
             self.repo_warnings.append("Repo has diverged from remote")
 
     def check_is_valid(self):
-        return not self.head_detached and not self.diverged
+        return (self.initialized and self.valid_git_repo and
+                self.git_remote != "?" and not self.head_detached and
+                not self.diverged)
 
     def _verify_repo(self, check_remote: bool = False) -> None:
         if not self.valid_git_repo:
@@ -745,9 +761,13 @@ class GitRepo:
 
     async def fetch(self) -> None:
         self._verify_repo(check_remote=True)
+        # Override legacy configurations mapping gitee into origin/*. Keep
+        # refs isolated without changing the user's .git/config.
+        refspec = f"+refs/heads/*:refs/remotes/{self.git_remote}/*"
         async with self.git_operation_lock:
             await self._run_git_cmd_async(
-                f"fetch {self.git_remote} --prune --progress")
+                f"fetch {shlex.quote(self.git_remote)} --prune --progress "
+                f"--refmap= {shlex.quote(refspec)}")
 
     async def clean(self) -> None:
         self._verify_repo()
@@ -761,13 +781,11 @@ class GitRepo:
                 f"Git Repo {self.alias}: Cannot perform pull on a "
                 "detached HEAD")
         async with self.git_operation_lock:
-            if self.is_beta:
-                # The selected tag is already fetched. Do not ask another
-                # remote to serve a raw SHA or accidentally pull its branch tip.
-                await self._run_git_cmd(f"merge --ff-only {self.upstream_commit}")
-            else:
-                await self._run_git_cmd_async(
-                    f"pull --ff-only --progress {self.git_remote} {self.git_branch}")
+            # Both channels integrate exactly the commit already fetched and
+            # verified. Another pull could use a legacy fetch refspec or a
+            # branch tip different from the one shown in update status.
+            await self._run_git_cmd(f"merge --ff-only {self.upstream_commit}",
+                                    timeout=300., retries=1)
 
     async def list_branches(self) -> List[str]:
         self._verify_repo()
@@ -1045,11 +1063,21 @@ class GitRepo:
             await self._check_lock_file_exists(remove=True)
         raise self.server.error(f"Git Command '{cmd}' failed")
 
+    @staticmethod
+    def _is_object_corruption(message: str) -> bool:
+        # Connection/authentication errors can also start with "fatal:".
+        # Only actual object corruption should trigger loose-object repair.
+        message = message.lower()
+        return ("object" in message and
+                any(reason in message for reason in
+                    (" is corrupt", " is empty", " is missing",
+                     "corrupt loose object", "corrupt object")))
+
     def _handle_process_output(self, output: bytes) -> None:
         self.fetch_input_recd = True
         out = output.decode().strip()
         if out:
-            if out.startswith("fatal: "):
+            if self._is_object_corruption(out):
                 self.repo_corrupt = True
             self.git_messages.append(out)
             self.cmd_helper.notify_update_response(out)
@@ -1083,8 +1111,7 @@ class GitRepo:
                            git_args: str,
                            timeout: float = 20.,
                            retries: int = 5,
-                           env: Optional[Dict[str, str]] = None,
-                           corrupt_msg: str = "fatal: "
+                           env: Optional[Dict[str, str]] = None
                            ) -> str:
         try:
             return await self.cmd_helper.run_cmd_with_response(
@@ -1098,11 +1125,10 @@ class GitRepo:
                 msg_lines.extend(stdout.split("\n"))
                 self.git_messages.append(stdout)
             if stderr:
-                msg_lines.extend(stdout.split("\n"))
+                msg_lines.extend(stderr.split("\n"))
                 self.git_messages.append(stderr)
             for line in msg_lines:
-                line = line.strip().lower()
-                if line.startswith(corrupt_msg):
+                if self._is_object_corruption(line):
                     self.repo_corrupt = True
                     break
             raise
