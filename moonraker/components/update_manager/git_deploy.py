@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import re
 import logging
+import locale
 from .app_deploy import AppDeploy
 
 # Annotation imports
@@ -75,6 +76,9 @@ class GitDeploy(AppDeploy):
 
     async def update(self) -> bool:
         await self.repo.wait_for_init()
+        # Refresh before changing files: language, remotes and local changes
+        # may have changed since the last status request.
+        await self._update_repo_state()
         if not self._is_valid:
             raise self.log_exc("Update aborted, repo not valid", False)
         if self.repo.is_dirty():
@@ -105,6 +109,8 @@ class GitDeploy(AppDeploy):
             await self.repo.clone()
             await self._update_repo_state()
         else:
+            # Do not reset to an old cached ref after a failed source refresh.
+            await self._update_repo_state()
             self.notify_status("Resetting Git Repo...")
             await self.repo.reset()
             await self._update_repo_state()
@@ -138,16 +144,10 @@ class GitDeploy(AppDeploy):
     async def _pull_repo(self) -> None:
         self.notify_status("Updating Repo...")
         try:
-            await self.repo.fetch()
-            if self.repo.is_detached():
-                await self.repo.checkout()
-            elif await self.repo.check_diverged():
-                self.notify_status(
-                    "Repo has diverged, attempting git reset"
-                )
-                await self.repo.reset()
-            else:
-                await self.repo.pull()
+            if self.repo.is_detached() or await self.repo.check_diverged():
+                raise self.server.error(
+                    "Repo has diverged or HEAD is detached; manual recovery required")
+            await self.repo.pull()
         except Exception as e:
             if self.repo.repo_corrupt:
                 self._is_valid = False
@@ -222,8 +222,30 @@ GIT_REF_FMT = (
     "'%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)"
     "%(else)%(objecttype) %(objectname)%(end) %(refname)'"
 )
-run_once = True
-screen_lang = None
+
+
+def read_screen_language(config_path: pathlib.Path) -> str:
+    """Read the user configuration and the newer saved UI overrides."""
+    marker = "#~# --- Do not edit below this line. This section is auto generated --- #~#"
+    user_lines: List[str] = []
+    saved_lines: List[str] = []
+    saved = False
+    try:
+        for line in config_path.read_text(encoding="utf-8-sig").splitlines():
+            if line == marker:
+                saved = True
+            elif not saved:
+                user_lines.append(line)
+            elif line.startswith("#~# "):
+                saved_lines.append(line[4:])
+        config = configparser.ConfigParser(interpolation=None, strict=False)
+        config.read_string("\n".join(user_lines))
+        config.read_string("\n".join(saved_lines))
+        return config.get("main", "language", fallback="").strip()
+    except (OSError, UnicodeError, configparser.Error):
+        return ""
+
+
 class GitRepo:
     tag_r = re.compile(r"(v?\d+(?:\.\d+){1,2}(-(alpha|beta)(\.\d+)?)?)(-\d+)?")
     def __init__(self,
@@ -235,8 +257,6 @@ class GitRepo:
                  primary_branch: str,
                  channel: str
                  ) -> None:
-        global run_once
-        global screen_lang
         self.server = cmd_helper.get_server()
         self.cmd_helper = cmd_helper
         self.alias = alias
@@ -266,37 +286,82 @@ class GitRepo:
         self.fetch_timeout_handle: Optional[asyncio.Handle] = None
         self.fetch_input_recd: bool = False
         self.is_beta = channel == "beta"
-        if run_once:
-            run_once = False
-            self.screen_config_path = "/home/mks/printer_data/config/KlipperScreen.conf"
-            self.screen_config = configparser.ConfigParser()
-            self.do_not_edit_line = "#~# --- Do not edit below this line. This section is auto generated --- #~#"
-            self.do_not_edit_prefix = "#~#"
-            try:
-                user_def, saved_defbuf = self.separate_saved_config(self.screen_config_path)
-                self.screen_config.read_string(saved_defbuf)
-                screen_lang = self.screen_config['main'].get("language", None)
-            except Exception as err:
-                    pass
+        data_path = pathlib.Path(self.server.get_app_args()["data_path"])
+        self.screen_config_path = data_path.joinpath("config", "KlipperScreen.conf")
 
-    def separate_saved_config(self, config_path):
-        user_def = []
-        saved_def = []
-        found_saved = False
-        if not os.path.exists(config_path):
-            return ["", None]
-        with open(config_path) as file:
-            for line in file:
-                line = line.replace('\n', '')
-                if line == self.do_not_edit_line:
-                    found_saved = True
-                    saved_def = []
-                    continue
-                if found_saved is False:
-                    user_def.append(line.replace('\n', ''))
-                elif line.startswith(self.do_not_edit_prefix):
-                    saved_def.append(line[(len(self.do_not_edit_prefix) + 1):])
-        return ["\n".join(user_def), None if saved_def is None else "\n".join(saved_def)]
+    async def _select_remote(self, need_fetch: bool) -> None:
+        # Do not change the branch's Git tracking configuration. Use the same
+        # selected remote for fetch, version comparison, pull and soft recovery.
+        remotes = (await self.remote("")).splitlines()
+        previous_remote = self.git_remote
+        tracked = previous_remote
+        if not self.head_detached:
+            try:
+                tracked = await self.get_config_item(
+                    f"branch.{self.git_branch}.remote")
+            except self.cmd_helper.scmd_error as err:
+                if err.return_code != 1:
+                    raise
+                tracked = "?"
+        fallback = tracked if tracked in remotes else "origin"
+        if fallback == "gitee" and "origin" in remotes:
+            fallback = "origin"
+        if fallback not in remotes:
+            raise self.server.error(f"Git Repo {self.alias}: No valid git remote detected")
+        config_path = self.screen_config_path
+        if not config_path.is_file():
+            config_path = config_path.with_name("klipperscreen.conf")
+        language = read_screen_language(config_path)
+        if language in ("", "system_lang"):
+            language = locale.getlocale()[0] or ""
+        chinese = language.startswith(("zh_CN", "zh_TW"))
+        preferred = fallback
+        if chinese and "gitee" in remotes:
+            preferred = "gitee"
+        if not need_fetch and previous_remote in remotes:
+            # The post-update refresh must keep the source just used by pull.
+            preferred = previous_remote
+        self.git_remote = preferred
+        self.upstream_url = await self.remote(f"get-url {preferred}")
+        # Hard recovery must use the actual origin, not replace it with a mirror.
+        self.recovery_url = (await self.remote("get-url origin")
+                             if "origin" in remotes else self.upstream_url)
+        # A Gitee mirror is intentional; never rewrite it to the GitHub URL.
+        if preferred != "gitee" and await self._check_moved_origin():
+            need_fetch = True
+        if need_fetch:
+            await self.fetch()
+        has_branch = await self._has_remote_branch()
+        # A lagging mirror may not contain the installed revision yet. Fall
+        # back to the tracked source only after rechecking its actual history.
+        if preferred != fallback and (not has_branch or await self.check_diverged()):
+            logging.info(f"Git Repo {self.alias}: {preferred}/{self.git_branch} "
+                         f"missing or incompatible, using {fallback}")
+            self.git_remote = fallback
+            self.upstream_url = await self.remote(f"get-url {fallback}")
+            if fallback != "gitee":
+                await self._check_moved_origin()
+            await self.fetch()
+            has_branch = await self._has_remote_branch()
+        if not has_branch:
+            raise self.server.error(f"Git Repo {self.alias}: Remote branch "
+                                    f"{self.git_remote}/{self.git_branch} not found")
+        self.recovery_url = (await self.remote("get-url origin")
+                             if "origin" in remotes else self.upstream_url)
+        logging.info(f"Git Repo {self.alias}: Update source "
+                     f"{self.git_remote}/{self.git_branch} (language={language or 'default'})")
+
+    async def _has_remote_branch(self) -> bool:
+        async with self.git_operation_lock:
+            try:
+                await self._run_git_cmd(
+                    f"show-ref --verify --quiet refs/remotes/{self.git_remote}/{self.git_branch}",
+                    retries=1)
+            except self.cmd_helper.scmd_error as err:
+                if err.return_code == 1:
+                    return False
+                raise
+        return True
 
     def restore_state(self, storage: Dict[str, Any]) -> None:
         self.valid_git_repo: bool = storage.get('repo_valid', False)
@@ -359,36 +424,7 @@ class GitRepo:
         try:
             await self.update_repo_status()
             self._verify_repo()
-            if not self.head_detached:
-                # lookup remote via git config
-                self.git_remote = await self.get_config_item(
-                    f"branch.{self.git_branch}.remote")
-
-            # Fetch the upstream url.  If the repo has been moved,
-            # set the new url
-            if screen_lang == "zh_CN" or screen_lang == "zh_TW":
-                self.upstream_url = await self.remote(f"get-url gitee")
-            else:
-                self.upstream_url = await self.remote(f"get-url {self.git_remote}")
-            if await self._check_moved_origin():
-                need_fetch = True
-            if self.git_remote == "origin":
-                self.recovery_url = self.upstream_url
-            else:
-                remote_list = (await self.remote("")).splitlines()
-                logging.debug(
-                    f"Git Repo {self.alias}: Detected Remotes - {remote_list}"
-                )
-                if "origin" in remote_list:
-                    self.recovery_url = await self.remote("get-url origin")
-                else:
-                    logging.info(
-                        f"Git Repo {self.alias}: Unable to detect recovery URL, "
-                        "Hard Recovery not available"
-                    )
-                    self.recovery_url = "?"
-            if need_fetch:
-                await self.fetch()
+            await self._select_remote(need_fetch)
             self.diverged = await self.check_diverged()
 
             # Populate list of current branches
@@ -546,10 +582,15 @@ class GitRepo:
     async def _parse_latest_tag(self) -> Tuple[str, str]:
         commit = tag = "?"
         try:
-            commit = await self.rev_list("--tags --max-count=1")
-            if not commit:
+            async with self.git_operation_lock:
+                tags = await self._run_git_cmd(
+                    f"for-each-ref --merged={self.git_remote}/{self.git_branch} "
+                    "--sort=-creatordate --format='%(refname:short)' refs/tags")
+            tag = next((name for name in tags.splitlines()
+                        if self.tag_r.fullmatch(name)), "?")
+            if tag == "?":
                 return "?", "?"
-            tag = await self.describe(f"--tags {commit}")
+            commit = await self.rev_parse(f"{tag}^{{commit}}")
         except Exception:
             pass
         else:
@@ -626,19 +667,13 @@ class GitRepo:
                 "merge-base --is-ancestor HEAD "
                 f"{self.git_remote}/{self.git_branch}"
             )
-            for _ in range(3):
-                try:
-                    await self._run_git_cmd(
-                        cmd, retries=1, corrupt_msg="error: "
-                    )
-                except self.cmd_helper.scmd_error as err:
-                    if err.return_code == 1:
-                        return True
-                    if self.repo_corrupt:
-                        raise
-                else:
-                    break
-                await asyncio.sleep(.5)
+            try:
+                await self._run_git_cmd(cmd, retries=1, corrupt_msg="error: ")
+            except self.cmd_helper.scmd_error as err:
+                if err.return_code == 1:
+                    return True
+                # Missing or broken refs are not evidence of compatible history.
+                raise
             return False
 
     def log_repo_info(self) -> None:
@@ -710,14 +745,9 @@ class GitRepo:
 
     async def fetch(self) -> None:
         self._verify_repo(check_remote=True)
-        if screen_lang == "zh_CN" or screen_lang == "zh_TW":
-            async with self.git_operation_lock:
-                await self._run_git_cmd_async(
-                    f"fetch gitee --prune --progress")
-        else:
-            async with self.git_operation_lock:
-                await self._run_git_cmd_async(
-                    f"fetch {self.git_remote} --prune --progress")
+        async with self.git_operation_lock:
+            await self._run_git_cmd_async(
+                f"fetch {self.git_remote} --prune --progress")
 
     async def clean(self) -> None:
         self._verify_repo()
@@ -730,16 +760,14 @@ class GitRepo:
             raise self.server.error(
                 f"Git Repo {self.alias}: Cannot perform pull on a "
                 "detached HEAD")
-        if screen_lang == "zh_CN" or screen_lang == "zh_TW":
-            cmd = "pull gitee master --progress"
-        else:
-            cmd = "pull --progress"
-        if self.server.is_debug_enabled():
-            cmd = f"{cmd} --rebase"
-        if self.is_beta:
-            cmd = f"{cmd} {self.git_remote} {self.upstream_commit}"
         async with self.git_operation_lock:
-            await self._run_git_cmd_async(cmd)
+            if self.is_beta:
+                # The selected tag is already fetched. Do not ask another
+                # remote to serve a raw SHA or accidentally pull its branch tip.
+                await self._run_git_cmd(f"merge --ff-only {self.upstream_commit}")
+            else:
+                await self._run_git_cmd_async(
+                    f"pull --ff-only --progress {self.git_remote} {self.git_branch}")
 
     async def list_branches(self) -> List[str]:
         self._verify_repo()
@@ -748,7 +776,7 @@ class GitRepo:
             return resp.strip().split("\n")
 
     async def remote(self, command: str) -> str:
-        self._verify_repo(check_remote=True)
+        self._verify_repo()
         async with self.git_operation_lock:
             resp = await self._run_git_cmd(
                 f"remote {command}")
@@ -775,7 +803,7 @@ class GitRepo:
     async def get_config_item(self, item: str) -> str:
         self._verify_repo()
         async with self.git_operation_lock:
-            resp = await self._run_git_cmd(f"config --get {item}")
+            resp = await self._run_git_cmd(f"config --get {item}", retries=1)
             return resp.strip()
 
     async def checkout(self, branch: Optional[str] = None) -> None:
