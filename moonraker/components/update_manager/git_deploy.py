@@ -49,6 +49,9 @@ class GitDeploy(AppDeploy):
     async def initialize(self) -> Dict[str, Any]:
         storage = await super().initialize()
         self.repo.restore_state(storage)
+        if not self._is_valid:
+            # Recheck a cached failure on startup even within the refresh interval.
+            self.last_refresh_time = 0.
         if not self.needs_refresh():
             self.repo.log_repo_info()
         return storage
@@ -60,8 +63,13 @@ class GitDeploy(AppDeploy):
             logging.exception("Error Refreshing git state")
 
     async def _update_repo_state(self, need_fetch: bool = True) -> None:
+        # Keep the last completed result visible while a slow fetch is pending.
+        try:
+            await self.repo.initialize(need_fetch=need_fetch)
+        except Exception:
+            self._is_valid = False
+            raise
         self._is_valid = False
-        await self.repo.initialize(need_fetch=need_fetch)
         self.log_info(f"Channel: {self.channel}")
         if not self.repo.check_is_valid():
             self.log_info("Repo validation check failed")
