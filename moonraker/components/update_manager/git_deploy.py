@@ -651,7 +651,8 @@ class GitRepo:
             async with self.git_operation_lock:
                 tags = await self._run_git_cmd(
                     f"for-each-ref --merged={self.git_remote}/{self.git_branch} "
-                    "--sort=-creatordate --format='%(refname:short)' refs/tags")
+                    "--sort=-version:refname --sort=-creatordate "
+                    "--format='%(refname:short)' refs/tags")
             tag = next((name for name in tags.splitlines()
                         if self.tag_r.fullmatch(name)), "?")
             if tag == "?":
