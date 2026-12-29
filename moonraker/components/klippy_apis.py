@@ -169,6 +169,12 @@ class KlippyAPI(Subscribable):
     async def emergency_stop(self) -> str:
         return await self._send_klippy_request(ESTOP_ENDPOINT, {})
 
+    async def set_update_guard(self, acquire: bool) -> None:
+        result = await self._send_klippy_request(
+            "gcode/update_guard", {"acquire": acquire})
+        if not isinstance(result, dict) or result.get("locked") is not acquire:
+            raise self.server.error("Klippy update guard not confirmed")
+
     async def get_klippy_info(self,
                               send_id: bool = False,
                               default: Union[Sentinel, _T] = Sentinel.MISSING

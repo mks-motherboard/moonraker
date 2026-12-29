@@ -23,26 +23,34 @@ class JobState:
     def __init__(self, config: ConfigHelper) -> None:
         self.server = config.get_server()
         self.last_print_stats: Dict[str, Any] = {}
+        self.recovering = False
         self.server.register_event_handler(
             "server:klippy_started", self._handle_started)
         self.server.register_event_handler(
             "server:status_update", self._status_update)
 
     async def _handle_started(self, state: str) -> None:
+        self.recovering = False
         if state != "ready":
             return
         kapis: KlippyAPI = self.server.lookup_component('klippy_apis')
-        sub: Dict[str, Optional[List[str]]] = {"print_stats": None}
+        sub: Dict[str, Optional[List[str]]] = {
+            "print_stats": None, "virtual_sdcard": ["recovering"]
+        }
         try:
             result = await kapis.subscribe_objects(sub)
         except self.server.error as e:
             logging.info(f"Error subscribing to print_stats")
+            return
+        self.recovering = bool(result.get("virtual_sdcard", {}).get("recovering"))
         self.last_print_stats = result.get("print_stats", {})
         if "state" in self.last_print_stats:
             state = self.last_print_stats["state"]
             logging.info(f"Job state initialized: {state}")
 
     async def _status_update(self, data: Dict[str, Any]) -> None:
+        if "recovering" in data.get("virtual_sdcard", {}):
+            self.recovering = bool(data["virtual_sdcard"]["recovering"])
         if 'print_stats' not in data:
             return
         ps = data['print_stats']

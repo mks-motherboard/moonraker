@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 import os
+import re
 import time
 import logging
 import json
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 RESERVED_ENDPOINTS = [
     "list_endpoints",
     "gcode/subscribe_output",
+    "gcode/update_guard",
     "register_remote_method",
 ]
 
@@ -60,6 +62,10 @@ class KlippyConnection:
         self.uds_address = pathlib.Path("/tmp/klippy_uds")
         self.writer: Optional[asyncio.StreamWriter] = None
         self.connection_mutex: asyncio.Lock = asyncio.Lock()
+        self.update_in_progress = False
+        self._guard_supported = False
+        self.update_guard_failed = False
+        self._guard_lock = asyncio.Lock()
         self.event_loop = self.server.get_event_loop()
         self.log_no_access = True
         # Connection State
@@ -320,6 +326,7 @@ class KlippyConnection:
         if result is None:
             return
         endpoints = result.get('endpoints', [])
+        self._guard_supported = "gcode/update_guard" in endpoints
         app: MoonrakerApp = self.server.lookup_component("application")
         for ep in endpoints:
             if ep not in RESERVED_ENDPOINTS:
@@ -374,6 +381,15 @@ class KlippyConnection:
             await self._request_initial_subscriptions()
             # Register remaining endpoints available
             await self._request_endpoints()
+            if self.is_ready() and self.update_in_progress:
+                # A full upgrade can restart Klippy before updating Moonraker.
+                async with self._guard_lock:
+                    if self.update_in_progress and self._guard_supported:
+                        try:
+                            await self.klippy_apis.set_update_guard(True)
+                        except ServerError:
+                            self.update_guard_failed = True
+                            logging.exception("Cannot reacquire Klippy update guard")
             startup_state = self._state
             await self.server.send_event(
                 "server:klippy_started", startup_state
@@ -507,10 +523,35 @@ class KlippyConnection:
                         conn_status[name] = val
             conn.send_status(conn_status, eventtime)
 
+    async def set_update_in_progress(self, active: bool) -> None:
+        async with self._guard_lock:
+            # Block new web/queue jobs before yielding for Klippy's atomic
+            # check. Older Klippy versions still get the Moonraker-side gate.
+            if active:
+                self.update_in_progress = True
+            try:
+                if self._guard_supported and self.is_connected() and (
+                    not active or self.is_ready()
+                ):
+                    await self.klippy_apis.set_update_guard(active)
+            finally:
+                if not active:
+                    self.update_in_progress = False
+                    self.update_guard_failed = False
+
     async def request(self, web_request: WebRequest) -> Any:
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()
+        if self.update_in_progress and (
+            rpc_method == "pause_resume/resume" or
+            (rpc_method == "gcode/script" and re.search(
+                r"^\s*(?:N\d+\s*)?(?:SDCARD_(?:PRINT|RECOVER)_FILE|M24|"
+                r"PRINT_START|RESUME(?:_INTERRUPTED)?|MKS_CHECK_CALIBRATION)\b",
+                web_request.get_str("script", ""), re.I | re.M
+            ))
+        ):
+            raise ServerError("Software update in progress", 409)
         if rpc_method == "objects/subscribe":
             return await self._request_subscripton(web_request)
         else:
@@ -624,6 +665,7 @@ class KlippyConnection:
         await machine.do_service_action("start", self.unit_name)
 
     async def _on_connection_closed(self) -> None:
+        self._guard_supported = False
         self._klippy_identified = False
         self._klippy_initializing = False
         self._klippy_started = False
