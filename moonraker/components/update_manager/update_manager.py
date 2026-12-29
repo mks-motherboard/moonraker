@@ -228,13 +228,19 @@ class UpdateManager:
         if notify:
             self.cmd_helper.notify_update_refreshed()
 
+    def _print_job_active(self) -> bool:
+        if not self.kconn.is_ready():
+            return False
+        job_state = self.server.lookup_component("job_state")
+        return job_state.get_last_stats().get("state") in ("printing", "paused")
+
     async def _handle_auto_refresh(self, eventtime: float) -> float:
         cur_hour = time.localtime(time.time()).tm_hour
         if self.initial_refresh_complete:
             # Update when the local time is between 12AM and 5AM
             if cur_hour >= MAX_UPDATE_HOUR:
                 return eventtime + UPDATE_REFRESH_INTERVAL
-            if self.kconn.is_printing():
+            if self._print_job_active():
                 # Don't Refresh during a print
                 logging.info("Klippy is printing, auto refresh aborted")
                 return eventtime + UPDATE_REFRESH_INTERVAL
@@ -265,8 +271,8 @@ class UpdateManager:
     async def _handle_update_request(self,
                                      web_request: WebRequest
                                      ) -> str:
-        if self.kconn.is_printing():
-            raise self.server.error("Update Refused: Klippy is printing")
+        if self._print_job_active():
+            raise self.server.error("Update Refused: Klippy is printing or paused")
         app: str = web_request.get_endpoint().split("/")[-1]
         if app == "client":
             app = web_request.get_str('name')
@@ -276,6 +282,8 @@ class UpdateManager:
         if updater is None:
             raise self.server.error(f"Updater {app} not available", 404)
         async with self.cmd_request_lock:
+            if self._print_job_active():
+                raise self.server.error("Update Refused: Klippy is printing or paused")
             self.cmd_helper.set_update_info(app, id(web_request))
             try:
                 await updater.update()
@@ -338,6 +346,8 @@ class UpdateManager:
                                           web_request: WebRequest
                                           ) -> str:
         async with self.cmd_request_lock:
+            if self._print_job_active():
+                raise self.server.error("Update Refused: Klippy is printing or paused")
             app_name = ""
             self.cmd_helper.set_update_info('full', id(web_request))
             self.cmd_helper.notify_update_response(
@@ -408,7 +418,7 @@ class UpdateManager:
         if (
             machine.validation_enabled() or
             self.cmd_helper.is_update_busy() or
-            self.kconn.is_printing() or
+            self._print_job_active() or
             not self.initial_refresh_complete
         ):
             if check_refresh:
@@ -457,7 +467,7 @@ class UpdateManager:
         if (
             machine.validation_enabled() or
             self.cmd_helper.is_update_busy() or
-            self.kconn.is_printing() or
+            self._print_job_active() or
             not self.initial_refresh_complete
         ):
             raise self.server.error(
@@ -481,9 +491,9 @@ class UpdateManager:
     async def _handle_repo_recovery(self,
                                     web_request: WebRequest
                                     ) -> str:
-        if self.kconn.is_printing():
+        if self._print_job_active():
             raise self.server.error(
-                "Recovery Attempt Refused: Klippy is printing")
+                "Recovery Attempt Refused: Klippy is printing or paused")
         app: str = web_request.get_str('name')
         hard = web_request.get_boolean("hard", False)
         update_deps = web_request.get_boolean("update_deps", False)
@@ -493,6 +503,8 @@ class UpdateManager:
         elif not isinstance(updater, GitDeploy):
             raise self.server.error(f"Upater {app} is not a Git Repo Type")
         async with self.cmd_request_lock:
+            if self._print_job_active():
+                raise self.server.error("Recovery Attempt Refused: Klippy is printing or paused")
             self.cmd_helper.set_update_info(f"recover_{app}", id(web_request))
             try:
                 await updater.recover(hard, update_deps)
