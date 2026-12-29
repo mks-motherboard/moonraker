@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 import asyncio
+from contextlib import asynccontextmanager
 import os
 import pathlib
 import logging
@@ -29,6 +30,7 @@ from typing import (
     TypeVar,
     Any,
     Awaitable,
+    AsyncIterator,
     Callable,
     Optional,
     Set,
@@ -78,7 +80,8 @@ class UpdateManager:
         self.kconn = self.server.lookup_component("klippy_connection")
         self.app_config = base_config.get_base_configuration(config)
         auto_refresh_enabled = config.getboolean('enable_auto_refresh', False)
-        self.cmd_helper = CommandHelper(config, self.get_updaters)
+        self.cmd_helper = CommandHelper(config, self.get_updaters,
+                                        self._print_job_active)
         self.updaters: Dict[str, BaseDeploy] = {}
         if config.getboolean('enable_system_updates', True):
             self.updaters['system'] = PackageDeploy(config, self.cmd_helper)
@@ -129,7 +132,7 @@ class UpdateManager:
 
         self.cmd_request_lock = asyncio.Lock()
         self.initial_refresh_complete: bool = False
-        self.klippy_identified_evt: Optional[asyncio.Event] = None
+        self.klippy_ready_evt: Optional[asyncio.Event] = None
 
         # Auto Status Refresh
         self.refresh_timer: Optional[FlexTimer] = None
@@ -167,6 +170,8 @@ class UpdateManager:
         # Register Ready Event
         self.server.register_event_handler(
             "server:klippy_identified", self._set_klipper_repo)
+        self.server.register_event_handler(
+            "server:klippy_ready", self._on_klippy_ready)
 
     def get_updaters(self) -> Dict[str, BaseDeploy]:
         return self.updaters
@@ -188,9 +193,11 @@ class UpdateManager:
                 self._handle_auto_refresh, self.event_loop.get_loop_time()
             )
 
+    def _on_klippy_ready(self) -> None:
+        if self.klippy_ready_evt is not None:
+            self.klippy_ready_evt.set()
+
     def _set_klipper_repo(self) -> None:
-        if self.klippy_identified_evt is not None:
-            self.klippy_identified_evt.set()
         kinfo = self.server.get_klippy_info()
         if not kinfo:
             logging.info("No valid klippy info received")
@@ -229,20 +236,35 @@ class UpdateManager:
             self.cmd_helper.notify_update_refreshed()
 
     def _print_job_active(self) -> bool:
+        if self.kconn.update_guard_failed:
+            return True
         if not self.kconn.is_ready():
             return False
         job_state = self.server.lookup_component("job_state")
-        return job_state.get_last_stats().get("state") in ("printing", "paused")
+        return (job_state.recovering or
+                job_state.get_last_stats().get("state") in ("printing", "paused"))
+
+    @asynccontextmanager
+    async def _update_session(self) -> AsyncIterator[None]:
+        async with self.cmd_request_lock:
+            self.cmd_helper.check_update_allowed()
+            try:
+                await self.kconn.set_update_in_progress(True)
+                self.cmd_helper.check_update_allowed()
+                yield
+            finally:
+                await self.kconn.set_update_in_progress(False)
 
     async def _handle_auto_refresh(self, eventtime: float) -> float:
         cur_hour = time.localtime(time.time()).tm_hour
+        if self._print_job_active():
+            # With auto-refresh disabled startup has no subsequent timer.
+            # Leave manual refresh available once the job ends.
+            self.initial_refresh_complete = True
+            return eventtime + UPDATE_REFRESH_INTERVAL
         if self.initial_refresh_complete:
             # Update when the local time is between 12AM and 5AM
             if cur_hour >= MAX_UPDATE_HOUR:
-                return eventtime + UPDATE_REFRESH_INTERVAL
-            if self._print_job_active():
-                # Don't Refresh during a print
-                logging.info("Klippy is printing, auto refresh aborted")
                 return eventtime + UPDATE_REFRESH_INTERVAL
         need_notify = False
         machine: Machine = self.server.lookup_component("machine")
@@ -256,6 +278,8 @@ class UpdateManager:
         async with self.cmd_request_lock:
             try:
                 for name, updater in list(self.updaters.items()):
+                    if self._print_job_active():
+                        break
                     if updater.needs_refresh():
                         await updater.refresh()
                         need_notify = True
@@ -272,7 +296,7 @@ class UpdateManager:
                                      web_request: WebRequest
                                      ) -> str:
         if self._print_job_active():
-            raise self.server.error("Update Refused: Klippy is printing or paused")
+            raise self.server.error("Update Refused: Klippy is printing, paused or recovering")
         app: str = web_request.get_endpoint().split("/")[-1]
         if app == "client":
             app = web_request.get_str('name')
@@ -281,73 +305,75 @@ class UpdateManager:
         updater = self.updaters.get(app, None)
         if updater is None:
             raise self.server.error(f"Updater {app} not available", 404)
-        async with self.cmd_request_lock:
-            if self._print_job_active():
-                raise self.server.error("Update Refused: Klippy is printing or paused")
+        async with self._update_session():
             self.cmd_helper.set_update_info(app, id(web_request))
             try:
-                await updater.update()
+                changed = await updater.update()
+                if not changed and not isinstance(updater, GitDeploy):
+                    self.cmd_helper.notify_update_response(
+                        "Already up to date", is_complete=True)
+                if app == 'config' and changed:
+                    self.cmd_helper.check_update_allowed()
+                    await self._apply_machine_config()
             except Exception as e:
                 self.cmd_helper.notify_update_response(
                     f"Error updating {app}: {e}", is_complete=True)
                 raise
             finally:
                 self.cmd_helper.clear_update_info()
-        if app == 'config':
-            model_path = '/home/mks/printer_data/config/printer_model.conf'
-            if os.path.exists(model_path):
-                with open(model_path, 'r') as file:
-                    lines = file.readlines()
-                destination_path = '/home/mks/printer_data/config/fixed_pin.cfg'
-                try:
-                    if 'K600_V1' in lines:
-                        logging.info("K600_V1 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_K600.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'P260' in lines:
-                        logging.info("P260 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_P260.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'P300_V1' in lines:
-                        logging.info("P300_V1 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_P300.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'S6_V1' in lines:
-                        logging.info("S6_V1 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_s6.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'K400_V1' in lines:
-                        logging.info("K400_V1 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_K400.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'K400_V2' in lines:
-                        logging.info("K400_V2 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_K400_V2.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'K400_V3' in lines:
-                        logging.info("K400_V3 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_K400_V3.cfg'
-                        shutil.copy(source_path, destination_path)
-                    elif 'F400' in lines:
-                        logging.info("F400 update")
-                        source_path = '/home/mks/printer_data/configbak/printer_f400tp.cfg'
-                        shutil.copy(source_path, destination_path)
-                except FileNotFoundError as e:
-                    logging.info(f"Error: Config file not found - {source_path}")
-                    logging.info(f"Error: Config file not found - {e}")
-                    # return f"error: config file not found - {e}"
-
-                kupdater = self.updaters.get('klipper')
-                if isinstance(kupdater, AppDeploy):
-                    await kupdater.restart_service()
         return "ok"
+
+    async def _apply_machine_config(self) -> None:
+        model_path = '/home/mks/printer_data/config/printer_model.conf'
+        if os.path.exists(model_path):
+            with open(model_path, 'r') as file:
+                lines = file.readlines()
+            destination_path = '/home/mks/printer_data/config/fixed_pin.cfg'
+            try:
+                if 'K600_V1' in lines:
+                    logging.info("K600_V1 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_K600.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'P260' in lines:
+                    logging.info("P260 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_P260.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'P300_V1' in lines:
+                    logging.info("P300_V1 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_P300.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'S6_V1' in lines:
+                    logging.info("S6_V1 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_s6.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'K400_V1' in lines:
+                    logging.info("K400_V1 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_K400.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'K400_V2' in lines:
+                    logging.info("K400_V2 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_K400_V2.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'K400_V3' in lines:
+                    logging.info("K400_V3 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_K400_V3.cfg'
+                    shutil.copy(source_path, destination_path)
+                elif 'F400' in lines:
+                    logging.info("F400 update")
+                    source_path = '/home/mks/printer_data/configbak/printer_f400tp.cfg'
+                    shutil.copy(source_path, destination_path)
+            except FileNotFoundError as e:
+                logging.info(f"Error: Config file not found - {source_path}")
+                logging.info(f"Error: Config file not found - {e}")
+                # return f"error: config file not found - {e}"
+            kupdater = self.updaters.get('klipper')
+            if isinstance(kupdater, AppDeploy):
+                await kupdater.restart_service()
 
     async def _handle_full_update_request(self,
                                           web_request: WebRequest
                                           ) -> str:
-        async with self.cmd_request_lock:
-            if self._print_job_active():
-                raise self.server.error("Update Refused: Klippy is printing or paused")
+        async with self._update_session():
             app_name = ""
             self.cmd_helper.set_update_info('full', id(web_request))
             self.cmd_helper.notify_update_response(
@@ -356,6 +382,7 @@ class UpdateManager:
                 # Perform system updates
                 if 'system' in self.updaters:
                     app_name = 'system'
+                    self.cmd_helper.check_update_allowed()
                     await self.updaters['system'].update()
 
                 # Update clients
@@ -363,35 +390,39 @@ class UpdateManager:
                     if name in ['klipper', 'moonraker', 'system']:
                         continue
                     app_name = name
+                    self.cmd_helper.check_update_allowed()
                     await updater.update()
 
                 # Update Klipper
                 app_name = 'klipper'
                 kupdater = self.updaters.get('klipper')
                 if isinstance(kupdater, AppDeploy):
-                    self.klippy_identified_evt = asyncio.Event()
+                    self.klippy_ready_evt = asyncio.Event()
+                    self.cmd_helper.check_update_allowed()
                     check_restart = await kupdater.update()
                     if self.cmd_helper.needs_service_restart(app_name):
                         await kupdater.restart_service()
                         check_restart = True
-                    if check_restart:
+                    if check_restart and "klipper" in kupdater.managed_services:
                         self.cmd_helper.notify_update_response(
-                            "Waiting for Klippy to reconnect (this may take"
+                            "Waiting for Klippy to become ready (this may take"
                             " up to 2 minutes)...")
                         try:
                             await asyncio.wait_for(
-                                self.klippy_identified_evt.wait(), 120.)
+                                self.klippy_ready_evt.wait(), 120.)
                         except asyncio.TimeoutError:
-                            self.cmd_helper.notify_update_response(
-                                "Klippy reconnect timed out...")
-                        else:
-                            self.cmd_helper.notify_update_response(
-                                "Klippy Reconnected")
-                        self.klippy_identified_evt = None
+                            raise self.server.error(
+                                "Klippy did not become ready after restart")
+                        if not self.kconn.is_ready():
+                            raise self.server.error("Klippy disconnected after restart")
+                        self.cmd_helper.check_update_allowed()
+                        self.cmd_helper.notify_update_response("Klippy ready")
+                    self.klippy_ready_evt = None
 
                 # Update Moonraker
                 app_name = 'moonraker'
                 moon_updater = cast(AppDeploy, self.updaters["moonraker"])
+                self.cmd_helper.check_update_allowed()
                 await moon_updater.update()
                 if self.cmd_helper.needs_service_restart(app_name):
                     await moon_updater.restart_service()
@@ -402,7 +433,9 @@ class UpdateManager:
                 self.cmd_helper.set_full_complete(True)
                 self.cmd_helper.notify_update_response(
                     f"Error updating {app_name}: {e}", is_complete=True)
+                raise
             finally:
+                self.klippy_ready_evt = None
                 self.cmd_helper.clear_update_info()
             return "ok"
 
@@ -439,7 +472,7 @@ class UpdateManager:
         vinfo: Dict[str, Any] = {}
         try:
             for name, updater in list(self.updaters.items()):
-                if check_refresh:
+                if check_refresh and not self._print_job_active():
                     await updater.refresh()
                 vinfo[name] = updater.get_update_status()
         except Exception:
@@ -476,7 +509,7 @@ class UpdateManager:
         async with self.cmd_request_lock:
             vinfo: Dict[str, Any] = {}
             for updater_name, updater in list(self.updaters.items()):
-                if name is None or updater_name == name:
+                if (name is None or updater_name == name) and not self._print_job_active():
                     await updater.refresh()
                 vinfo[updater_name] = updater.get_update_status()
             ret = self.cmd_helper.get_rate_limit_stats()
@@ -493,7 +526,7 @@ class UpdateManager:
                                     ) -> str:
         if self._print_job_active():
             raise self.server.error(
-                "Recovery Attempt Refused: Klippy is printing or paused")
+                "Recovery Attempt Refused: Klippy is printing, paused or recovering")
         app: str = web_request.get_str('name')
         hard = web_request.get_boolean("hard", False)
         update_deps = web_request.get_boolean("update_deps", False)
@@ -502,9 +535,7 @@ class UpdateManager:
             raise self.server.error(f"Updater {app} not available", 404)
         elif not isinstance(updater, GitDeploy):
             raise self.server.error(f"Upater {app} is not a Git Repo Type")
-        async with self.cmd_request_lock:
-            if self._print_job_active():
-                raise self.server.error("Recovery Attempt Refused: Klippy is printing or paused")
+        async with self._update_session():
             self.cmd_helper.set_update_info(f"recover_{app}", id(web_request))
             try:
                 await updater.recover(hard, update_deps)
@@ -526,10 +557,12 @@ class CommandHelper:
     def __init__(
         self,
         config: ConfigHelper,
-        get_updater_cb: Callable[[], Dict[str, BaseDeploy]]
+        get_updater_cb: Callable[[], Dict[str, BaseDeploy]],
+        print_job_active: Callable[[], bool]
     ) -> None:
         self.server = config.get_server()
         self.get_updaters = get_updater_cb
+        self.print_job_active = print_job_active
         self.http_client: HttpClient
         self.http_client = self.server.lookup_component("http_client")
         config.getboolean('enable_repo_debug', False, deprecate=True)
@@ -603,6 +636,11 @@ class CommandHelper:
 
     def needs_service_restart(self, svc_name: str) -> bool:
         return svc_name in self.pending_service_restarts
+
+    def check_update_allowed(self) -> None:
+        if self.print_job_active():
+            raise self.server.error(
+                "Update refused: printing, paused or recovering", 409)
 
     def is_app_updating(self, app_name: str) -> bool:
         return self.cur_update_app == app_name
@@ -773,6 +811,7 @@ class PackageDeploy(BaseDeploy):
         self.cmd_helper.notify_update_response("Updating packages...")
         try:
             await self._update_package_cache(force=True, notify=True)
+            self.cmd_helper.check_update_allowed()
             await self.provider.upgrade_system()
         except Exception:
             raise self.server.error("Error updating system packages")
@@ -1458,6 +1497,7 @@ class WebClientDeploy(BaseDeploy):
                 self.cmd_helper.on_download_progress)
             self.cmd_helper.notify_update_response(
                 f"Download Complete, extracting release to '{self.path}'")
+            self.cmd_helper.check_update_allowed()
             await event_loop.run_in_thread(
                 self._extract_release, temp_persist_dir,
                 temp_download_file)

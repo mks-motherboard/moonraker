@@ -370,6 +370,7 @@ class ZipDeploy(AppDeploy):
             self.notify_status(
                 f"Download Complete, extracting release to '{self.path}'")
             event_loop = self.server.get_event_loop()
+            self.cmd_helper.check_update_allowed()
             await event_loop.run_in_thread(
                 self._extract_release, temp_download_file)
         finally:
