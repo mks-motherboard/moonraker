@@ -357,7 +357,7 @@ class GitRepo:
         previous_remote = self.git_remote
         tracked = previous_remote
         candidates = []
-        if set(remotes).intersection(MKS_HOSTS):
+        if not remotes or set(remotes).intersection(MKS_HOSTS):
             candidates = self._source_order(remotes)
         elif not self.head_detached:
             try:
@@ -983,14 +983,16 @@ class GitRepo:
             ref = shlex.quote(f"refs/remotes/{primary}/{branch}")
             backup_ref = shlex.quote(f"refs/remotes/{name}/{branch}")
             await staged_git(f"update-ref {backup_ref} {ref}")
-            if primary in remotes:
+            if remotes:
                 await staged_git(f"remote remove {primary}")
         for remote, source in remotes.items():
             if name != remote:
                 await staged_git(f"remote add {remote} {shlex.quote(source)}")
-        if name != primary and primary in remotes:
+        if name != primary and remotes:
+            # A backup from the other host must not create a new primary.
+            tracked = primary if primary in remotes else next(iter(remotes))
             await staged_git(
-                f"config {shlex.quote('branch.' + branch + '.remote')} {primary}")
+                f"config {shlex.quote('branch.' + branch + '.remote')} {tracked}")
             await staged_git(
                 f"config {shlex.quote('branch.' + branch + '.merge')} "
                 f"{shlex.quote('refs/heads/' + branch)}")
