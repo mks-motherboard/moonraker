@@ -60,6 +60,10 @@ class LocalGitRepo(GitRepo):
         if parts[0] != "fetch":
             raise AssertionError(f"Unexpected transport command: {cmd}")
         remote = parts[1]
+        for alias, url in self._backup_sources().items():
+            if remote == url:
+                remote = alias
+                break
         if remote in self.corrupt_remotes:
             self.repo_corrupt = True
             raise ServerError("object is corrupt")
@@ -102,7 +106,7 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
         git(self.client, "config", "branch.main.merge", "refs/heads/main")
         self.config = root / "config" / "KlipperScreen.conf"
         self.config.parent.mkdir()
-        self.repo = LocalGitRepo(LocalHelper(root), self.client, "KlipperScreen",
+        self.repo = LocalGitRepo(LocalHelper(root), self.client, "test-client",
                                  str(self.origin), None, "main", "dev")
         self.repo.restore_state({})
         self.repo.remote_heads["origin"] = {"main": self.origin_head}
@@ -121,6 +125,70 @@ class TestUpdateSource(unittest.IsolatedAsyncioTestCase):
     def add_mirror(self):
         git(self.client, "remote", "add", "gitee", str(self.mirror))
         self.repo.remote_heads["gitee"] = {"main": self.mirror_head}
+
+    async def test_mks_order_and_backup_refresh(self):
+        self.repo.alias = "klipperscreen"
+        self.add_mirror()
+        self.commit_marker()
+        for lang, first, last in (("zh_CN", "gitee", "origin"),
+                                  ("en", "origin", "gitee")):
+            self.language(lang)
+            self.repo.transport_commands.clear()
+            self.repo.failed_remotes = {first, first + "_backup", last}
+            backup = last + "_backup"
+            self.repo.remote_heads[backup] = {"main": self.marker_head}
+            await self.repo.initialize()
+            urls = self.repo._backup_sources()
+            self.assertEqual([shlex.split(c)[1] for c in self.repo.transport_commands],
+                             [first, urls[first + "_backup"], last, urls[backup]])
+            await self.repo.initialize(need_fetch=False)
+            self.assertEqual(self.repo.git_remote, backup)
+            self.assertTrue(self.repo.check_is_valid())
+            self.assertEqual(len(self.repo.transport_commands), 4)
+            self.assertEqual(git(self.client, "remote"), "gitee\norigin")
+
+    def commit_marker(self):
+        (self.client / "screen.py").write_text("# screen")
+        git(self.client, "add", "screen.py")
+        self.marker_head = self.commit(self.client, "screen")
+        git(self.client, "bundle", "create", str(self.mirror), "main")
+        git(self.client, "reset", "--hard", "HEAD~1")
+
+    async def test_real_backup_fetch_and_fast_forward(self):
+        self.repo.alias = "KlipperScreen"
+        self.language("en")
+        self.commit_marker()
+        git(self.client, "config", "--unset", "branch.main.remote")
+        config = self.client / ".git" / "config"
+        before = config.read_bytes()
+
+        async def local_fetch(cmd, **kwargs):
+            args = shlex.split(cmd)
+            if args[1] == "origin":
+                raise ServerError("offline")
+            self.assertEqual(args[1], "https://github.com/mks-motherboard/KlipperScreen")
+            args[1] = str(self.mirror)
+            git(self.client, *args)
+
+        self.repo._run_git_cmd_async = local_fetch
+        await self.repo.initialize()
+        self.assertTrue(self.repo.check_is_valid())
+        self.assertEqual(self.repo.git_remote, "origin_backup")
+        await self.repo.pull()
+        await self.repo.initialize(need_fetch=False)
+        self.assertTrue(self.repo.is_current())
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), self.marker_head)
+        self.assertEqual(config.read_bytes(), before)
+
+    async def test_missing_primary_and_wrong_project(self):
+        self.repo.alias = "KlipperScreen"
+        self.language("zh")
+        self.repo.remote_heads["gitee_backup"] = {"main": self.mirror_head}
+        await self.repo.initialize()
+        self.assertEqual(self.repo.git_remote, "origin")
+        self.assertTrue(self.repo.check_is_valid())
+        self.assertIn("https://gitee.com/mks-motherboard/KlipperScreen",
+                      self.repo.transport_commands[0])
 
     async def test_chinese_origin_only(self):
         self.language("zh_CN")

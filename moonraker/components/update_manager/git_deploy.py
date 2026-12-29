@@ -222,8 +222,19 @@ class GitDeploy(AppDeploy):
 GIT_ASYNC_TIMEOUT = 300.
 GIT_ENV_VARS = {
     'GIT_HTTP_LOW_SPEED_LIMIT': "1000",
-    'GIT_HTTP_LOW_SPEED_TIME ': "20"
+    'GIT_HTTP_LOW_SPEED_TIME': "20",
+    'GIT_TERMINAL_PROMPT': "0"
 }
+MKS_PROJECTS = {
+    "crowsnest": "crowsnest",
+    "kiauh": "kiauh.sh",
+    "klipper": "klippy/klippy.py",
+    "KlipperScreen": "screen.py",
+    "mainsail-config": "mainsail.cfg",
+    "moonraker": "moonraker/server.py",
+    "moonraker-obico": "moonraker_obico/app.py",
+}
+MKS_HOSTS = {"origin": "github.com", "gitee": "gitee.com"}
 GIT_MAX_LOG_CNT = 100
 GIT_LOG_FMT = (
     "\"sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E\""
@@ -299,13 +310,22 @@ class GitRepo:
         data_path = pathlib.Path(self.server.get_app_args()["data_path"])
         self.screen_config_path = data_path.joinpath("config", "KlipperScreen.conf")
 
+    def _backup_sources(self) -> Dict[str, str]:
+        names = (self.alias.lower(), self.git_path.name.lower())
+        project = next((p for name in names for p in MKS_PROJECTS
+                        if p.lower() == name), None)
+        if project is None:
+            return {}
+        return {f"{name}_backup": f"https://{host}/mks-motherboard/{project}"
+                for name, host in MKS_HOSTS.items()}
+
     async def _select_remote(self, need_fetch: bool) -> None:
         # Do not change the branch's Git tracking configuration. Use the same
         # selected remote for fetch, version comparison, pull and soft recovery.
         remotes = (await self.remote("")).splitlines()
         previous_remote = self.git_remote
         tracked = previous_remote
-        if not self.head_detached:
+        if not self.head_detached and not set(remotes).intersection(MKS_HOSTS):
             try:
                 tracked = await self.get_config_item(
                     f"branch.{self.git_branch}.remote")
@@ -321,10 +341,17 @@ class GitRepo:
             language = locale.getlocale()[0] or ""
         chinese = language.lower().replace("-", "_").split("_")[0] == "zh"
         preferred = ("gitee", "origin") if chinese else ("origin", "gitee")
-        candidates = [remote for remote in preferred if remote in remotes]
+        backups = self._backup_sources()
+        candidates = []
+        if any(name in remotes for name in preferred):
+            for name in preferred:
+                if name in remotes:
+                    candidates.append(name)
+                if backups:
+                    candidates.append(f"{name}_backup")
         if not candidates and tracked in remotes:
             candidates.append(tracked)
-        if not need_fetch and previous_remote in remotes:
+        if not need_fetch and previous_remote in candidates:
             # The post-update refresh must keep the source just used by pull.
             candidates = [previous_remote]
         else:
@@ -338,21 +365,34 @@ class GitRepo:
         # automatic updates. Try the other configured source first.
         diverged_source: Optional[Tuple[str, str]] = None
         last_error: Optional[Exception] = None
+        seen = set()
         for remote in candidates:
             self.git_remote = remote
             try:
-                self.upstream_url = await self.remote(
+                self.upstream_url = backups.get(remote) or await self.remote(
                     f"get-url {shlex.quote(remote)}")
+                url = re.sub(r"(?:\.git)?/$|\.git$", "", self.upstream_url)
+                if url in seen:
+                    continue
+                seen.add(url)
                 # A Gitee mirror is intentional; do not rewrite its URL.
-                moved = remote == "origin" and await self._check_moved_origin()
+                moved = (not backups and remote == "origin" and
+                         await self._check_moved_origin())
                 if need_fetch or moved:
                     await self.fetch()
                 if not await self._has_remote_branch():
                     raise self.server.error(
                         f"Remote branch {remote}/{self.git_branch} not found")
+                if remote in backups:
+                    project = self.upstream_url.rsplit("/", 1)[1]
+                    marker = MKS_PROJECTS[project]
+                    async with self.git_operation_lock:
+                        await self._run_git_cmd(
+                            f"cat-file -e refs/remotes/{remote}/{self.git_branch}:{marker}",
+                            retries=1)
                 if not await self.check_diverged():
                     break
-                if diverged_source is None:
+                if diverged_source is None and remote not in backups:
                     diverged_source = (remote, self.upstream_url)
                 logging.info(f"Git Repo {self.alias}: "
                              f"{remote}/{self.git_branch} has diverged")
@@ -368,8 +408,12 @@ class GitRepo:
                     f"Git Repo {self.alias}: No usable update source") from last_error
             self.git_remote, self.upstream_url = diverged_source
         # Retain the canonical origin for explicit hard recovery when present.
-        self.recovery_url = (await self.remote("get-url origin")
-                             if "origin" in remotes else self.upstream_url)
+        self.recovery_url = self.upstream_url
+        if "origin" in remotes and self.git_remote != "origin":
+            try:
+                self.recovery_url = await self.remote("get-url origin")
+            except ServerError:
+                logging.info(f"Git Repo {self.alias}: Cannot read origin URL")
         logging.info(f"Git Repo {self.alias}: Update source "
                      f"{self.git_remote}/{self.git_branch} (language={language or 'default'})")
 
@@ -771,11 +815,12 @@ class GitRepo:
         self._verify_repo(check_remote=True)
         # Override legacy configurations mapping gitee into origin/*. Keep
         # refs isolated without changing the user's .git/config.
+        source = self._backup_sources().get(self.git_remote, self.git_remote)
         refspec = f"+refs/heads/*:refs/remotes/{self.git_remote}/*"
         async with self.git_operation_lock:
             await self._run_git_cmd_async(
-                f"fetch {shlex.quote(self.git_remote)} --prune --progress "
-                f"--refmap= {shlex.quote(refspec)}")
+                f"fetch {shlex.quote(source)} --prune --progress "
+                f"--refmap= {shlex.quote(refspec)}", retries=1)
 
     async def clean(self) -> None:
         self._verify_repo()
