@@ -255,6 +255,44 @@ class UpdateManager:
             finally:
                 await self.kconn.set_update_in_progress(False)
 
+    async def _refresh_projects(self, projects: List[Tuple[str, BaseDeploy]]) -> None:
+        # Caller holds cmd_request_lock. Never overlap checks of the same
+        # checkout, or run installer/package operations in the Git pool.
+        slots = asyncio.Semaphore(3)
+        paths: Dict[pathlib.Path, asyncio.Lock] = {}
+        git_jobs = []
+        remaining = []
+
+        async def check(name: str, updater: BaseDeploy) -> None:
+            if self._print_job_active() or self.updaters.get(name) is not updater:
+                return
+            started = time.monotonic()
+            try:
+                await updater.refresh()
+            except Exception:
+                logging.exception("Update check failed for %s", name)
+                raise
+            logging.info("Update check %s: %.2fs", name, time.monotonic() - started)
+            if len(projects) > 1:
+                self.cmd_helper.notify_update_refreshed()
+
+        async def check_git(name: str, updater: GitDeploy) -> None:
+            async with paths.setdefault(updater.path, asyncio.Lock()), slots:
+                await check(name, updater)
+
+        for name, updater in projects:
+            if isinstance(updater, GitDeploy):
+                git_jobs.append(check_git(name, updater))
+            else:
+                remaining.append((name, updater))
+        # Wait for siblings even if notification or status generation fails.
+        results = await asyncio.gather(*git_jobs, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        for name, updater in remaining:
+            await check(name, updater)
+
     async def _handle_auto_refresh(self, eventtime: float) -> float:
         cur_hour = time.localtime(time.time()).tm_hour
         if self._print_job_active():
@@ -277,12 +315,10 @@ class UpdateManager:
             return eventtime + UPDATE_REFRESH_INTERVAL
         async with self.cmd_request_lock:
             try:
-                for name, updater in list(self.updaters.items()):
-                    if self._print_job_active():
-                        break
-                    if updater.needs_refresh():
-                        await updater.refresh()
-                        need_notify = True
+                projects = [(name, updater) for name, updater in self.updaters.items()
+                            if updater.needs_refresh()]
+                need_notify = bool(projects)
+                await self._refresh_projects(projects)
             except Exception:
                 logging.exception("Unable to Refresh Status")
                 return eventtime + UPDATE_REFRESH_INTERVAL
@@ -459,27 +495,17 @@ class UpdateManager:
             check_refresh = False
 
         if check_refresh:
-            # Acquire the command request lock if we want force a refresh
-            await self.cmd_request_lock.acquire()
-            # Now that we have acquired the lock reject attempts to spam
-            # the refresh request.
-            lrt = max([upd.get_last_refresh_time()
-                       for upd in self.updaters.values()])
-            if time.time() < lrt + 60.:
-                logging.debug("update_manager: refresh bypassed due to spam")
-                check_refresh = False
-                self.cmd_request_lock.release()
-        vinfo: Dict[str, Any] = {}
-        try:
-            for name, updater in list(self.updaters.items()):
-                if check_refresh and not self._print_job_active():
-                    await updater.refresh()
-                vinfo[name] = updater.get_update_status()
-        except Exception:
-            raise
-        finally:
-            if check_refresh:
-                self.cmd_request_lock.release()
+            async with self.cmd_request_lock:
+                # A recent check of one project must not suppress other repos.
+                now = time.time()
+                projects = [
+                    (name, upd) for name, upd in self.updaters.items()
+                    if now - upd.get_last_refresh_time() >=
+                    (5. if isinstance(upd, GitDeploy) else 60.)
+                ]
+                check_refresh = bool(projects)
+                await self._refresh_projects(projects)
+        vinfo = {name: upd.get_update_status() for name, upd in self.updaters.items()}
         ret = self.cmd_helper.get_rate_limit_stats()
         ret['version_info'] = vinfo
         ret['busy'] = self.cmd_helper.is_update_busy()
@@ -507,11 +533,10 @@ class UpdateManager:
                 "Server is busy, cannot perform refresh", 503
             )
         async with self.cmd_request_lock:
-            vinfo: Dict[str, Any] = {}
-            for updater_name, updater in list(self.updaters.items()):
-                if (name is None or updater_name == name) and not self._print_job_active():
-                    await updater.refresh()
-                vinfo[updater_name] = updater.get_update_status()
+            projects = [(key, upd) for key, upd in self.updaters.items()
+                        if name is None or key == name]
+            await self._refresh_projects(projects)
+            vinfo = {key: upd.get_update_status() for key, upd in self.updaters.items()}
             ret = self.cmd_helper.get_rate_limit_stats()
             ret['version_info'] = vinfo
             ret['busy'] = self.cmd_helper.is_update_busy()
