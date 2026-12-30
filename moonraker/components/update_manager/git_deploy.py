@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 import asyncio
+import copy
 import os
 import pathlib
 import shutil
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     from ..http_client import HttpClient
 
 class GitDeploy(AppDeploy):
+    _refresh_status: Optional[Dict[str, Any]] = None
+
     def __init__(self, config: ConfigHelper, cmd_helper: CommandHelper) -> None:
         super().__init__(config, cmd_helper, "Git Repo")
         self._configure_path(config)
@@ -60,10 +63,17 @@ class GitDeploy(AppDeploy):
         return storage
 
     async def refresh(self) -> None:
+        # Other repos can publish a result while this one is switching sources.
+        # Publish only complete states, including the previous warnings/commits.
+        self._refresh_status = copy.deepcopy(self.get_update_status())
+        self.repo.checking_status = True
         try:
             await self._update_repo_state()
         except Exception:
             logging.exception("Error Refreshing git state")
+        finally:
+            self.repo.checking_status = False
+            self._refresh_status = None
 
     async def _update_repo_state(self, need_fetch: bool = True) -> None:
         # Keep the last completed result visible while a slow fetch is pending.
@@ -157,6 +167,8 @@ class GitDeploy(AppDeploy):
         await self.recover(True, True)
 
     def get_update_status(self) -> Dict[str, Any]:
+        if self._refresh_status is not None:
+            return self._refresh_status
         status = super().get_update_status()
         status.update(self.repo.get_repo_status())
         return status
@@ -236,6 +248,7 @@ class GitDeploy(AppDeploy):
 
 
 GIT_ASYNC_TIMEOUT = 300.
+GIT_CHECK_IDLE_TIMEOUT = 15.
 GIT_ENV_VARS = {
     'GIT_HTTP_LOW_SPEED_LIMIT': "1000",
     'GIT_HTTP_LOW_SPEED_TIME': "20",
@@ -302,6 +315,7 @@ class GitRepo:
         self.cmd_helper = cmd_helper
         self.alias = alias
         self.git_path = git_path
+        self.checking_status = False
         git_dir = git_path.parent
         git_base = git_path.name
         self.origin_url = origin_url
@@ -1235,14 +1249,16 @@ class GitRepo:
         while retries:
             self.git_messages.clear()
             self.fetch_input_recd = False
+            idle = (GIT_CHECK_IDLE_TIMEOUT if self.checking_status
+                    and cmd.startswith("fetch ") else GIT_ASYNC_TIMEOUT)
             self.fetch_timeout_handle = event_loop.delay_callback(
-                GIT_ASYNC_TIMEOUT, self._check_process_active,
-                scmd, cmd)
+                idle, self._check_process_active, scmd, cmd, idle)
             try:
                 await scmd.run(timeout=0)
             except Exception:
                 pass
-            self.fetch_timeout_handle.cancel()
+            finally:
+                self.fetch_timeout_handle.cancel()
             ret = scmd.get_return_code()
             if ret == 0:
                 self.git_messages.clear()
@@ -1286,7 +1302,8 @@ class GitRepo:
 
     async def _check_process_active(self,
                                     scmd: shell_command.ShellCommand,
-                                    cmd_name: str
+                                    cmd_name: str,
+                                    idle: float = GIT_ASYNC_TIMEOUT
                                     ) -> None:
         ret = scmd.get_return_code()
         if ret is not None:
@@ -1299,8 +1316,7 @@ class GitRepo:
             event_loop = self.server.get_event_loop()
             self.fetch_input_recd = False
             self.fetch_timeout_handle = event_loop.delay_callback(
-                GIT_ASYNC_TIMEOUT, self._check_process_active,
-                scmd, cmd_name)
+                idle, self._check_process_active, scmd, cmd_name, idle)
         else:
             # Request has timed out with no input, terminate it
             logging.debug(f"Git Repo {self.alias}: {cmd_name} timed out")
